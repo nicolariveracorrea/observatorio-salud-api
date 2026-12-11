@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<title>Observatorio de Salud Territorial · Administración</title>
+<meta name="theme-color" content="#13213f">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div id="loginView" class="login-shell">
+  <section class="login-brand">
+    <div class="brand-mark"><span></span><span></span><span></span></div>
+    <p class="eyebrow">Observatorio de Salud Territorial</p>
+    <h1>Datos y evidencia<br>para decidir mejor.</h1>
+    <p class="login-lead">Espacio de administración para centralizar bases, documentos de vigilancia y la trazabilidad del modelo. Los documentos no entrenan el modelo por sí solos.</p>
+    <ul class="login-points">
+      <li>Carga validada de CSV y Excel</li>
+      <li>Biblioteca compartida de evidencia</li>
+      <li>Roles, sesiones y auditoría</li>
+    </ul>
+    <p class="login-foot">Servicio privado · acceso con credenciales institucionales</p>
+  </section>
+  <section class="login-panel">
+    <form id="loginForm" class="login-card" autocomplete="on">
+      <p class="eyebrow dark">Acceso administrativo</p>
+      <h2>Iniciar sesión</h2>
+      <p class="muted">Usa el correo y la contraseña asignados por el administrador.</p>
+      <label>Correo electrónico
+        <input id="loginEmail" type="email" autocomplete="username" required placeholder="nombre@institucion.gob.pe">
+      </label>
+      <label>Contraseña
+        <input id="loginPassword" type="password" autocomplete="current-password" required placeholder="••••••••">
+      </label>
+      <div id="loginError" class="form-error" role="alert"></div>
+      <button class="btn primary wide" id="loginBtn" type="submit">Entrar</button>
+      <p class="login-help">Si no tienes acceso, solicita credenciales al responsable del observatorio. La contraseña inicial se entrega fuera de este repositorio.</p>
+    </form>
+  </section>
+</div>
+
+<div id="appView" class="app-shell" hidden>
+  <aside class="sidebar" id="sidebar">
+    <div class="side-brand">
+      <div class="brand-mark small"><span></span><span></span><span></span></div>
+      <div><b>Observatorio</b><small>Salud Territorial</small></div>
+    </div>
+    <nav id="nav" class="nav"></nav>
+    <div class="side-foot">
+      <div class="side-user"><b id="sideName">—</b><small id="sideRole">—</small></div>
+      <button class="side-link" id="pwdBtn" type="button">Cambiar contraseña</button>
+      <button class="side-link" id="logoutBtn" type="button">Cerrar sesión</button>
+    </div>
+  </aside>
+  <div class="main-shell">
+    <header class="topbar">
+      <button class="icon-btn" id="menuBtn" type="button" aria-label="Abrir menú">☰</button>
+      <div><p class="crumbs">Administración</p><h1 id="pageTitle">Resumen</h1></div>
+      <div class="top-actions">
+        <a class="btn ghost" id="publicLink" href="#" target="_blank" rel="noopener">Ver dashboard público</a>
+        <span class="avatar" id="avatar">—</span>
+      </div>
+    </header>
+    <main id="page" class="page"></main>
+  </div>
+</div>
+
+<div id="modal" class="modal" aria-hidden="true">
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <div class="modal-head"><h2 id="modalTitle"></h2><button class="icon-btn" type="button" data-close aria-label="Cerrar">×</button></div>
+    <div id="modalBody" class="modal-body"></div>
+    <div id="modalFoot" class="modal-foot"></div>
+  </div>
+</div>
+<div id="toast" class="toast" role="status"></div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

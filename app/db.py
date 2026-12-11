@@ -1,0 +1,180 @@
+"""Acceso a SQLite y esquema inicial del backend."""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from .config import Settings
+from .security import hash_password
+
+log = logging.getLogger("observatorio.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('admin', 'analista', 'lector')),
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_login TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ip TEXT,
+    user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS datasets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    source TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('validado', 'publicado', 'vacio')),
+    checksum TEXT NOT NULL,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    uploaded_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    published_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_datasets_created ON datasets(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+    ubigeo TEXT NOT NULL,
+    department TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    month INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+    indicator TEXT NOT NULL,
+    value REAL NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (dataset_id, ubigeo, year, month, indicator)
+);
+CREATE INDEX IF NOT EXISTS idx_obs_dataset ON observations(dataset_id);
+CREATE INDEX IF NOT EXISTS idx_obs_period ON observations(year, month, indicator);
+CREATE INDEX IF NOT EXISTS idx_obs_dept ON observations(ubigeo, year, month);
+
+CREATE TABLE IF NOT EXISTS dataset_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE,
+    row_number INTEGER,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_errors_dataset ON dataset_errors(dataset_id);
+
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    territory TEXT NOT NULL DEFAULT 'TODOS',
+    topic TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    storage_name TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    uploaded_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_docs_created ON documents(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_docs_sha ON documents(sha256);
+CREATE INDEX IF NOT EXISTS idx_docs_territory ON documents(territory);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    action TEXT NOT NULL,
+    entity TEXT NOT NULL DEFAULT '',
+    entity_id TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+@contextmanager
+def db(settings: Settings) -> Iterator[sqlite3.Connection]:
+    settings.ensure_dirs()
+    conn = sqlite3.connect(str(settings.db_path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(settings: Settings) -> None:
+    with db(settings) as conn:
+        conn.executescript(SCHEMA)
+        conn.execute("PRAGMA user_version = 1")
+
+
+def seed_admin(settings: Settings) -> None:
+    """Crea el administrador inicial si no existe ningún usuario."""
+    with db(settings) as conn:
+        existing = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+        if existing:
+            return
+        password = settings.admin_password
+        generated = False
+        if not password:
+            password = secrets.token_urlsafe(12)
+            generated = True
+        stamp = now_iso()
+        conn.execute(
+            """INSERT INTO users (email, name, password_hash, role, active, created_at)
+               VALUES (?, ?, ?, 'admin', 1, ?)""",
+            (
+                settings.admin_email.strip().lower(),
+                settings.admin_name.strip() or "Administrador",
+                hash_password(password),
+                stamp,
+            ),
+        )
+        if generated:
+            secret_file = Path(settings.data_dir) / "admin_inicial.txt"
+            secret_file.write_text(
+                "Usuario administrador inicial\n"
+                f"Correo: {settings.admin_email.strip().lower()}\n"
+                f"Contraseña: {password}\n"
+                "Cambia esta contraseña después de entrar y elimina este archivo.\n",
+                encoding="utf-8",
+            )
+            try:
+                secret_file.chmod(0o600)
+            except OSError:
+                pass
+            log.warning("Administrador creado. Contraseña inicial en %s", secret_file)
+        else:
+            log.info("Administrador creado con la contraseña definida en OBS_ADMIN_PASSWORD.")

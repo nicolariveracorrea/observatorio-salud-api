@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: observatorio-salud-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: OBS_ENV
+        value: production
+      # En el plan gratuito el disco es efímero: sirve para demostración.
+      # Para datos persistentes usa plan Starter + disco (ver README).
+      - key: OBS_DATA_DIR
+        value: /tmp/observatorio-data
+      - key: OBS_ADMIN_EMAIL
+        value: admin@observatorio.local
+      - key: OBS_ADMIN_PASSWORD
+        sync: false
+      - key: OBS_PUBLIC_DASHBOARD_URL
+        value: https://nicolariveracorrea.github.io/observatorio-salud-pwa/
+      - key: OBS_ALLOWED_ORIGINS
+        value: https://nicolariveracorrea.github.io,https://observatorio-salud.onrender.com

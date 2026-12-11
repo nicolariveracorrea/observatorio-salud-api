@@ -1,0 +1,640 @@
+"use strict";
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const TOKEN_KEY = "os_backend_token";
+const state = {
+  token: sessionStorage.getItem(TOKEN_KEY) || "",
+  user: null,
+  meta: null,
+  stats: null,
+  page: "resumen",
+  docs: [],
+  docQuery: "",
+};
+const PAGES = {
+  resumen: { title: "Resumen", icon: "◧" },
+  datos: { title: "Datos", icon: "▤" },
+  documentos: { title: "Documentos", icon: "▣" },
+  modelo: { title: "Modelo", icon: "◈" },
+  usuarios: { title: "Usuarios", icon: "◎", admin: true },
+  auditoria: { title: "Auditoría", icon: "≡", admin: true },
+};
+
+function esc(value) {
+  return String(value == null ? "" : value).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+function fmtNum(n) {
+  if (n == null || Number.isNaN(Number(n))) return "—";
+  return new Intl.NumberFormat("es-PE").format(Number(n));
+}
+function fmtDate(value, withTime = false) {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return d.toLocaleDateString("es-PE", withTime
+    ? { year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" }
+    : { year: "numeric", month: "short", day: "2-digit" });
+}
+function fmtBytes(n) {
+  if (!n) return "0 KB";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+function detailText(data) {
+  if (!data) return "";
+  if (typeof data === "string") return data;
+  if (typeof data.detail === "string") return data.detail;
+  if (data.detail && typeof data.detail === "object") {
+    const base = data.detail.message || "No se pudo completar la operación.";
+    const errs = Array.isArray(data.detail.errors) ? data.detail.errors.slice(0, 3).join(" · ") : "";
+    return errs ? `${base} ${errs}` : base;
+  }
+  return data.message || "";
+}
+function toast(message, kind = "") {
+  const el = $("#toast");
+  el.textContent = message;
+  el.className = "toast show" + (kind ? " " + kind : "");
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => { el.className = "toast" + (kind ? " " + kind : ""); }, 4200);
+}
+function roleLabel(role) {
+  return { admin: "Administrador", analista: "Analista", lector: "Lector" }[role] || role || "—";
+}
+function indLabel(key) {
+  const item = state.meta?.indicators?.find((x) => x.key === key);
+  return item ? item.label : key;
+}
+function initials(name) {
+  return String(name || "?").trim().split(/\s+/).slice(0, 2).map((x) => x[0]).join("").toUpperCase();
+}
+
+async function api(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.token) headers.Authorization = "Bearer " + state.token;
+  let body = options.body;
+  if (body && !(body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(body);
+  }
+  const response = await fetch("/api" + path, { method: options.method || "GET", headers, body });
+  const type = response.headers.get("content-type") || "";
+  const data = type.includes("application/json") ? await response.json() : await response.text();
+  if (!response.ok) {
+    if (response.status === 401) handleUnauthorized();
+    throw new Error(detailText(data) || `Error ${response.status}`);
+  }
+  return data;
+}
+
+async function apiBlob(path) {
+  const response = await fetch("/api" + path, { headers: { Authorization: "Bearer " + state.token } });
+  if (!response.ok) {
+    if (response.status === 401) handleUnauthorized();
+    let data = null;
+    try { data = await response.json(); } catch (_) { /* no json */ }
+    throw new Error(detailText(data) || "No se pudo descargar el archivo.");
+  }
+  return response.blob();
+}
+
+function handleUnauthorized() {
+  sessionStorage.removeItem(TOKEN_KEY);
+  state.token = "";
+  state.user = null;
+  showLogin("La sesión expiró. Vuelve a iniciar sesión.");
+}
+
+function showLogin(message = "") {
+  $("#appView").hidden = true;
+  $("#loginView").hidden = false;
+  const error = $("#loginError");
+  error.textContent = message;
+  error.classList.toggle("show", Boolean(message));
+  setTimeout(() => $("#loginEmail")?.focus(), 60);
+}
+function showApp() {
+  $("#loginView").hidden = true;
+  $("#appView").hidden = false;
+  $("#sideName").textContent = state.user.name || state.user.email;
+  $("#sideRole").textContent = roleLabel(state.user.role);
+  $("#avatar").textContent = initials(state.user.name || state.user.email);
+  $("#avatar").title = state.user.email;
+  const publicLink = $("#publicLink");
+  publicLink.href = state.stats?.public_dashboard_url || "https://nicolariveracorrea.github.io/observatorio-salud-pwa/";
+  renderNav();
+  navigate(state.page || "resumen");
+}
+
+function renderNav() {
+  const nav = $("#nav");
+  const entries = Object.entries(PAGES).filter(([, cfg]) => !cfg.admin || state.user.role === "admin");
+  nav.innerHTML = entries.map(([key, cfg], i) => {
+    const sep = key === "usuarios" ? `<div class="sep"></div>` : "";
+    return `${sep}<a href="#${key}" data-page="${key}" class="${state.page === key ? "active" : ""}"><span class="ico">${cfg.icon}</span>${cfg.title}</a>`;
+  }).join("");
+  $$("#nav a").forEach((a) => a.addEventListener("click", (event) => {
+    event.preventDefault();
+    navigate(a.dataset.page);
+  }));
+}
+
+async function navigate(page) {
+  if (!PAGES[page] || (PAGES[page].admin && state.user.role !== "admin")) page = "resumen";
+  state.page = page;
+  $("#pageTitle").textContent = PAGES[page].title;
+  $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === page));
+  $("#sidebar").classList.remove("open");
+  $("#page").innerHTML = `<div class="empty"><b>Cargando…</b>Preparando la información.</div>`;
+  try {
+    if (page === "resumen") await renderResumen();
+    if (page === "datos") await renderDatos();
+    if (page === "documentos") await renderDocumentos();
+    if (page === "modelo") await renderModelo();
+    if (page === "usuarios") await renderUsuarios();
+    if (page === "auditoria") await renderAuditoria();
+  } catch (error) {
+    $("#page").innerHTML = `<div class="banner warn"><div class="b-ico">!</div><div><b>No se pudo cargar la página.</b>${esc(error.message)}</div></div>`;
+  }
+}
+
+async function refreshStats() {
+  try { state.stats = await api("/stats"); } catch (_) { /* la página ya muestra el error */ }
+}
+
+/* ------------------------------------------------------------------ login */
+$("#loginForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("#loginBtn");
+  const error = $("#loginError");
+  error.className = "form-error";
+  button.disabled = true;
+  button.textContent = "Entrando…";
+  try {
+    const data = await api("/auth/login", {
+      method: "POST",
+      body: { email: $("#loginEmail").value.trim(), password: $("#loginPassword").value },
+    });
+    state.token = data.token;
+    state.user = data.user;
+    sessionStorage.setItem(TOKEN_KEY, data.token);
+    await bootstrap();
+  } catch (err) {
+    error.textContent = err.message;
+    error.classList.add("show");
+  } finally {
+    button.disabled = false;
+    button.textContent = "Entrar";
+  }
+});
+
+$("#logoutBtn").addEventListener("click", async () => {
+  try { await api("/auth/logout", { method: "POST" }); } catch (_) { /* sesión ya cerrada */ }
+  sessionStorage.removeItem(TOKEN_KEY);
+  state.token = "";
+  state.user = null;
+  showLogin();
+});
+$("#pwdBtn").addEventListener("click", openPasswordModal);
+$("#menuBtn").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
+
+async function bootstrap() {
+  if (!state.token) return showLogin();
+  try {
+    state.user = await api("/auth/me");
+    state.meta = await api("/meta");
+    await refreshStats();
+    showApp();
+  } catch (err) {
+    if (state.token) showLogin(err.message);
+  }
+}
+
+/* ------------------------------------------------------------------ resumen */
+async function renderResumen() {
+  await refreshStats();
+  const c = state.stats.counts;
+  const model = state.stats.model;
+  const cards = [
+    ["Conjuntos de datos", c.datasets, c.published + " publicados", "var(--blue)"],
+    ["Observaciones", c.observations, "filas validadas", "var(--green)"],
+    ["Documentos", c.documents, fmtBytes(c.documents_bytes), "var(--purple)"],
+    ["Usuarios activos", c.users, "con acceso al sistema", "var(--amber)"],
+  ];
+  $("#page").innerHTML = `
+    <div class="page-head">
+      <div><h2>Resumen del espacio de trabajo</h2>
+      <p>Datos, documentos y trazabilidad en un solo lugar. El dashboard público es independiente: una carga aquí no lo modifica hasta que el equipo genere una nueva versión revisada.</p></div>
+      <div class="actions">
+        ${state.user.role !== "lector" ? `<a class="btn primary" href="#datos">Cargar datos</a>` : ""}
+        <a class="btn" href="#modelo">Ver modelo</a>
+      </div>
+    </div>
+    ${model.available ? "" : `<div class="banner warn"><div class="b-ico">!</div><div><b>Modelo sin resumen disponible.</b>${esc(model.message || "Sube el resumen de evaluación al servidor para mostrar sus métricas.")}</div></div>`}
+    <section class="grid k4">
+      ${cards.map(([label, value, note, color]) => `<div class="card kpi" style="--c:${color}"><small>${label}</small><b>${fmtNum(value)}</b><span>${esc(note)}</span></div>`).join("")}
+    </section>
+    <section class="grid side mt">
+      <div class="card">
+        <div class="card-head"><div><h3>Actividad reciente</h3><div class="sub">Últimas cargas registradas</div></div></div>
+        <div class="card-body">
+          <div class="mini-list">
+            <div><span>Último conjunto de datos</span><b>${state.stats.last_dataset ? esc(state.stats.last_dataset.name) : "Sin cargas"}</b></div>
+            <div><span>Último documento</span><b>${state.stats.last_document ? esc(state.stats.last_document.title) : "Sin documentos"}</b></div>
+            <div><span>Errores de validación acumulados</span><b>${fmtNum(c.errors)}</b></div>
+          </div>
+          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni reentrenan el modelo automáticamente.</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Estado del modelo</h3><span class="badge ${model.available ? "ok" : "warn"}">${model.available ? "Disponible" : "Pendiente"}</span></div>
+        <div class="card-body">
+          <p class="note">${model.available ? "Resumen de evaluación cargado en el servidor. Consulta las métricas y la versión en la sección Modelo." : esc(model.message || "Aún no hay resumen del modelo.")}</p>
+          <a class="btn ghost mt" href="#modelo">Abrir ficha del modelo</a>
+          <div class="note mt"><b>Recordatorio:</b> el modelo no se reentrena con cada carga. Hace falta un proceso validado con el panel completo.</div>
+        </div>
+      </div>
+    </section>`;
+}
+
+/* ------------------------------------------------------------------ datos */
+async function renderDatos() {
+  const canUpload = state.user.role !== "lector";
+  const isAdmin = state.user.role === "admin";
+  $("#page").innerHTML = `
+    <div class="page-head"><div><h2>Datos territoriales</h2>
+      <p>Sube bases en formato largo o ancho. El servidor valida departamento, año, mes, indicador y rangos antes de guardar.</p></div></div>
+    ${canUpload ? `<section class="card mb">
+      <div class="card-head"><div><h3>Cargar un conjunto de datos</h3><div class="sub">CSV o XLSX · hasta 10 MB · 25 departamentos · 2014–2035</div></div></div>
+      <div class="card-body">
+        <form id="datasetForm" class="form-grid">
+          <label>Nombre del conjunto<input name="name" placeholder="Ej. Mortalidad 2026 · actualización MINSA"></label>
+          <label>Año (opcional)<input name="year" type="number" min="2014" max="2035" placeholder="Se detecta del archivo"></label>
+          <label>Fuente<input name="source" placeholder="MINSA, INEI, OEFA…"></label>
+          <label>Descripción<input name="description" placeholder="Qué contiene y para qué sirve"></label>
+          <div class="full">
+            <div class="drop" id="dsDrop"><b>Arrastra el archivo o haz clic para elegirlo</b><small>CSV o XLSX. También puedes usar la plantilla del dashboard.</small><input id="dsFile" name="file" type="file" accept=".csv,.xlsx" required hidden></div>
+            <div class="file-name" id="dsFileName"></div>
+          </div>
+          <div class="full actions"><button class="btn primary" id="dsSubmit" type="submit">Validar y cargar</button><span class="note">La carga queda en estado <b>validado</b>; un administrador decide después si la marca como publicada para el equipo.</span></div>
+        </form>
+      </div>
+    </section>` : `<div class="banner"><div class="b-ico">i</div><div>Tu rol es de lectura: puedes consultar y descargar, pero no cargar datos.</div></div>`}
+    <section class="card">
+      <div class="card-head"><div><h3>Conjuntos cargados</h3><div class="sub" id="dsCount">—</div></div><button class="btn ghost small" id="dsRefresh" type="button">Actualizar</button></div>
+      <div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Año</th><th>Estado</th><th class="num">Filas</th><th class="num">Errores</th><th>Subido por</th><th>Fecha</th><th></th></tr></thead><tbody id="dsBody"><tr><td colspan="8" class="empty">Cargando…</td></tr></tbody></table></div>
+    </section>`;
+  if (canUpload) bindDatasetForm();
+  $("#dsRefresh").onclick = loadDatasets;
+  await loadDatasets(isAdmin);
+}
+
+function bindDatasetForm() {
+  const form = $("#datasetForm");
+  const drop = $("#dsDrop"), input = $("#dsFile"), name = $("#dsFileName");
+  drop.onclick = () => input.click();
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("drag"); };
+  drop.ondragleave = () => drop.classList.remove("drag");
+  drop.ondrop = (e) => {
+    e.preventDefault(); drop.classList.remove("drag");
+    if (e.dataTransfer.files[0]) {
+      const dt = new DataTransfer(); dt.items.add(e.dataTransfer.files[0]); input.files = dt.files;
+      name.textContent = e.dataTransfer.files[0].name;
+    }
+  };
+  input.onchange = () => { name.textContent = input.files[0]?.name || ""; };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const button = $("#dsSubmit");
+    button.disabled = true; button.textContent = "Validando…";
+    try {
+      const data = await api("/datasets", { method: "POST", body: new FormData(form) });
+      toast(`Carga validada: ${fmtNum(data.valid_rows)} filas, ${fmtNum(data.errors.length)} errores.`, "ok");
+      form.reset(); name.textContent = "";
+      await loadDatasets(state.user.role === "admin");
+      await refreshStats();
+    } catch (err) { toast(err.message, "bad"); }
+    finally { button.disabled = false; button.textContent = "Validar y cargar"; }
+  };
+}
+
+async function loadDatasets(isAdmin = false) {
+  const body = $("#dsBody");
+  try {
+    const data = await api("/datasets");
+    $("#dsCount").textContent = `${data.count} conjunto(s) · ${fmtNum(data.items.reduce((a, x) => a + (x.row_count || 0), 0))} filas`;
+    if (!data.items.length) {
+      body.innerHTML = `<tr><td colspan="8" class="empty"><b>Todavía no hay datos cargados.</b>Sube el primer archivo para empezar.</td></tr>`;
+      return;
+    }
+    body.innerHTML = data.items.map((d) => `<tr>
+      <td><b>${esc(d.name)}</b><div class="note">${esc(d.description || d.source || "")}</div></td>
+      <td>${d.year || "—"}</td>
+      <td><span class="badge ${d.status === "publicado" ? "ok" : d.status === "vacio" ? "bad" : "info"}">${esc(d.status)}</span></td>
+      <td class="num">${fmtNum(d.row_count)}</td>
+      <td class="num">${fmtNum(d.error_count)}</td>
+      <td>${esc(d.uploader_name || "—")}</td>
+      <td class="nowrap">${fmtDate(d.created_at)}</td>
+      <td><div class="actions">
+        <button class="btn small" data-view-ds="${esc(d.id)}">Ver</button>
+        ${isAdmin && d.status !== "publicado" ? `<button class="btn small" data-pub-ds="${esc(d.id)}">Publicar</button>` : ""}
+        ${isAdmin ? `<button class="btn small danger" data-del-ds="${esc(d.id)}">Eliminar</button>` : ""}
+      </div></td></tr>`).join("");
+    $$("[data-view-ds]", body).forEach((b) => b.onclick = () => openDataset(b.dataset.viewDs));
+    $$("[data-pub-ds]", body).forEach((b) => b.onclick = () => publishDataset(b.dataset.pubDs));
+    $$("[data-del-ds]", body).forEach((b) => b.onclick = () => deleteDataset(b.dataset.delDs));
+  } catch (err) {
+    body.innerHTML = `<tr><td colspan="8" class="empty">${esc(err.message)}</td></tr>`;
+  }
+}
+
+async function openDataset(id) {
+  openModal("Detalle del conjunto", `<div class="empty">Cargando…</div>`);
+  try {
+    const data = await api("/datasets/" + id);
+    const d = data.dataset;
+    const rows = data.observations.map((o) => `<tr><td>${esc(o.department)}</td><td>${o.year}</td><td>${o.month}</td><td>${esc(indLabel(o.indicator))}</td><td class="num">${o.value}</td><td>${esc(o.source || "")}</td></tr>`).join("");
+    const errors = data.errors.length ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>Errores de validación</b>${data.errors.map((e) => esc(e.message)).join("<br>")}</div></div>` : "";
+    setModalBody(`
+      <div class="mini-list">
+        <div><span>Nombre</span><b>${esc(d.name)}</b></div>
+        <div><span>Estado</span><b>${esc(d.status)}</b></div>
+        <div><span>Filas válidas</span><b>${fmtNum(d.row_count)}</b></div>
+        <div><span>Errores</span><b>${fmtNum(d.error_count)}</b></div>
+        <div><span>Fuente</span><b>${esc(d.source || "—")}</b></div>
+        <div><span>Subido por</span><b>${esc(d.uploader_name || "—")}</b></div>
+      </div>
+      ${errors}
+      <h3 class="mt" style="font-size:13px;margin-bottom:8px">Primeras observaciones (${fmtNum(data.observations_total)} en total)</h3>
+      <div class="table-wrap"><table><thead><tr><th>Departamento</th><th>Año</th><th>Mes</th><th>Indicador</th><th class="num">Valor</th><th>Fuente</th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="empty">Sin observaciones.</td></tr>`}</tbody></table></div>
+      <p class="note mt">La marca de publicación es solo para el equipo: no cambia el dashboard público ni reentrena el modelo.</p>`);
+  } catch (err) { setModalBody(`<div class="banner warn">${esc(err.message)}</div>`); }
+}
+
+async function publishDataset(id) {
+  if (!confirm("¿Publicar este conjunto? Quedará marcado como publicado para el equipo.")) return;
+  try { await api(`/datasets/${id}/publish`, { method: "POST" }); toast("Conjunto publicado.", "ok"); await loadDatasets(true); }
+  catch (err) { toast(err.message, "bad"); }
+}
+async function deleteDataset(id) {
+  if (!confirm("¿Eliminar este conjunto y todas sus observaciones? Esta acción no se puede deshacer.")) return;
+  try { await api("/datasets/" + id, { method: "DELETE" }); toast("Conjunto eliminado.", "ok"); await loadDatasets(true); await refreshStats(); }
+  catch (err) { toast(err.message, "bad"); }
+}
+
+/* --------------------------------------------------------------- documentos */
+async function renderDocumentos() {
+  const canUpload = state.user.role !== "lector";
+  const isAdmin = state.user.role === "admin";
+  const options = (state.meta.territories || []).map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
+  $("#page").innerHTML = `
+    <div class="page-head"><div><h2>Biblioteca de evidencia</h2>
+      <p>Papers, informes y notas de vigilancia compartidos por el equipo. Son apoyo documental: no entrenan ni modifican el modelo.</p></div></div>
+    ${canUpload ? `<section class="card mb">
+      <div class="card-head"><div><h3>Subir documentos</h3><div class="sub">PDF, DOCX, TXT, MD, CSV o imágenes · hasta 25 MB por archivo</div></div></div>
+      <div class="card-body"><form id="docForm" class="form-grid">
+        <label>Título<input name="title" placeholder="Ej. Vigilancia de IRA en Loreto, 2025"></label>
+        <label>Autores<input name="authors" placeholder="Autor o institución"></label>
+        <label>Año<input name="year" type="number" min="1900" max="2035" value="${new Date().getFullYear()}"></label>
+        <label>Territorio<select name="territory">${options}</select></label>
+        <label>Tema<input name="topic" placeholder="Vigilancia epidemiológica, calidad del aire…"></label>
+        <label>Nota<input name="notes" placeholder="Hallazgo principal o uso previsto"></label>
+        <div class="full"><div class="drop" id="docDrop"><b>Arrastra el documento o haz clic para elegirlo</b><small>Se guarda en el servidor y queda disponible para todo el equipo con acceso.</small><input id="docFile" name="file" type="file" required hidden></div><div class="file-name" id="docFileName"></div></div>
+        <div class="full actions"><button class="btn primary" id="docSubmit" type="submit">Subir documento</button><span class="note">No se usa para reentrenar el modelo.</span></div>
+      </form></div></section>` : `<div class="banner"><div class="b-ico">i</div><div>Tu rol es de lectura: puedes consultar y descargar documentos, pero no subirlos.</div></div>`}
+    <section class="card">
+      <div class="card-head"><div><h3>Documentos disponibles</h3><div class="sub" id="docCount">—</div></div><input class="search" id="docSearch" placeholder="Buscar por título, autor, tema…" value="${esc(state.docQuery)}"></div>
+      <div class="card-body"><div class="doc-grid" id="docGrid"><div class="empty">Cargando…</div></div></div>
+    </section>`;
+  if (canUpload) bindDocForm();
+  $("#docSearch").oninput = (event) => {
+    state.docQuery = event.target.value;
+    clearTimeout(window._docTimer);
+    window._docTimer = setTimeout(() => loadDocs(isAdmin, canUpload), 280);
+  };
+  await loadDocs(isAdmin, canUpload);
+}
+
+function bindDocForm() {
+  const form = $("#docForm"), drop = $("#docDrop"), input = $("#docFile"), name = $("#docFileName");
+  drop.onclick = () => input.click();
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("drag"); };
+  drop.ondragleave = () => drop.classList.remove("drag");
+  drop.ondrop = (e) => {
+    e.preventDefault(); drop.classList.remove("drag");
+    if (e.dataTransfer.files[0]) {
+      const dt = new DataTransfer(); dt.items.add(e.dataTransfer.files[0]); input.files = dt.files;
+      name.textContent = e.dataTransfer.files[0].name;
+    }
+  };
+  input.onchange = () => { name.textContent = input.files[0]?.name || ""; };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const button = $("#docSubmit");
+    button.disabled = true; button.textContent = "Subiendo…";
+    try {
+      await api("/documents", { method: "POST", body: new FormData(form) });
+      toast("Documento guardado.", "ok");
+      form.reset(); name.textContent = ""; state.docQuery = ""; $("#docSearch").value = "";
+      await loadDocs(state.user.role === "admin", true); await refreshStats();
+    } catch (err) { toast(err.message, "bad"); }
+    finally { button.disabled = false; button.textContent = "Subir documento"; }
+  };
+}
+
+async function loadDocs(isAdmin, canUpload) {
+  const grid = $("#docGrid");
+  try {
+    const q = encodeURIComponent(state.docQuery.trim());
+    const data = await api("/documents?search=" + q);
+    state.docs = data.items;
+    $("#docCount").textContent = `${data.count} documento(s) en el servidor`;
+    if (!data.items.length) {
+      grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><b>No hay documentos que mostrar.</b>${state.docQuery ? "Prueba con otra búsqueda." : "Sube el primer paper o informe de vigilancia."}</div>`;
+      return;
+    }
+    grid.innerHTML = data.items.map((d) => {
+      const ext = (d.filename.split(".").pop() || "DOC").toUpperCase().slice(0, 4);
+      const cls = ext === "PDF" ? "pdf" : ["DOC", "DOCX"].includes(ext) ? "doc" : ["TXT", "MD", "CSV"].includes(ext) ? "txt" : "";
+      const meta = [d.year, d.territory, d.topic].filter(Boolean).map(esc).join(" · ");
+      return `<article class="doc-card">
+        <div class="doc-top"><div class="doc-ic ${cls}">${esc(ext)}</div><div><div class="doc-title">${esc(d.title)}</div><div class="doc-meta">${meta || "Sin clasificar"} · ${fmtBytes(d.size)}</div></div></div>
+        ${d.authors ? `<div class="doc-note">${esc(d.authors)}</div>` : ""}
+        ${d.notes ? `<div class="doc-note">${esc(d.notes)}</div>` : ""}
+        <div class="doc-actions">
+          <button class="btn small" data-doc-dl="${esc(d.id)}" data-doc-name="${esc(d.filename)}">Descargar</button>
+          ${isAdmin ? `<button class="btn small danger" data-doc-del="${esc(d.id)}">Eliminar</button>` : ""}
+        </div></article>`;
+    }).join("");
+    $$("[data-doc-dl]", grid).forEach((b) => b.onclick = () => downloadDoc(b.dataset.docDl, b.dataset.docName));
+    $$("[data-doc-del]", grid).forEach((b) => b.onclick = () => deleteDoc(b.dataset.docDel));
+  } catch (err) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${esc(err.message)}</div>`;
+  }
+}
+
+async function downloadDoc(id, filename) {
+  try {
+    const blob = await apiBlob(`/documents/${id}/download`);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename || "documento"; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (err) { toast(err.message, "bad"); }
+}
+async function deleteDoc(id) {
+  if (!confirm("¿Eliminar este documento del servidor? También se borrará el archivo almacenado.")) return;
+  try {
+    await api("/documents/" + id, { method: "DELETE" });
+    toast("Documento eliminado.", "ok");
+    await loadDocs(state.user.role === "admin", state.user.role !== "lector");
+    await refreshStats();
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+/* ------------------------------------------------------------------- modelo */
+async function renderModelo() {
+  const data = await api("/model/status");
+  if (!data.available) {
+    $("#page").innerHTML = `<div class="page-head"><div><h2>Modelo</h2><p>Estado de la evaluación predictiva que sustenta el dashboard.</p></div></div>
+      <div class="banner warn"><div class="b-ico">!</div><div><b>Sin resumen disponible.</b>${esc(data.message || "El servidor no encuentra el archivo de evaluación.")}</div></div>
+      <div class="card"><div class="card-body"><p class="note">El backend no reentrena modelos. Para actualizar las métricas hay que ejecutar el pipeline de auditoría con el panel completo y validación temporal, y luego copiar el resumen al servidor.</p></div></div>`;
+    return;
+  }
+  const s = data.summary || {};
+  $("#page").innerHTML = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Ficha de la evaluación cargada en el servidor. Es de solo lectura: el backend no reentrena ni cambia el modelo.</p></div><span class="badge ok">Disponible</span></div>
+    <div class="grid side">
+      <div class="card"><div class="card-head"><div><h3>Resumen de evaluación</h3><div class="sub">${esc(data.source || "")}</div></div></div><div class="card-body">
+        <div class="model-list">
+          <div><span>Versión</span><b>${esc(s.version || "—")}</b></div>
+          <div><span>Evaluación</span><b>${esc(s.evaluation_id || "—")}</b></div>
+          <div><span>Entrenamiento</span><b>${fmtNum(s.n_train)}</b></div>
+          <div><span>Prueba</span><b>${fmtNum(s.n_test)}</b></div>
+          <div><span>Departamentos</span><b>${s.depts_train ? `${fmtNum(s.depts_train)} train · ${fmtNum(s.depts_test)} test` : "—"}</b></div>
+          <div><span>Cobertura</span><b>${s.join_audit ? `${fmtNum(s.join_audit.cohorte_completa)} / ${fmtNum(s.join_audit.mortalidad_elegible)} (${fmtNum(s.join_audit.cobertura_pct)}%)` : "—"}</b></div>
+        </div>
+        <p class="note mt"><b>Lectura honesta:</b> la persistencia (usar el valor del mes anterior) es la referencia con mejor desempeño. Los modelos ambientales tienen AUC cercano al azar y R² negativo; no se usan como alerta temprana.</p>
+      </div></div>
+      <div class="card"><div class="card-head"><h3>JSON completo</h3><span class="badge">solo lectura</span></div><div class="card-body"><pre class="model-json">${esc(JSON.stringify(s, null, 2))}</pre></div></div>
+    </div>`;
+}
+
+/* ------------------------------------------------------------------ usuarios */
+async function renderUsuarios() {
+  const data = await api("/users");
+  $("#page").innerHTML = `
+    <div class="page-head"><div><h2>Usuarios y roles</h2><p>Administra quién puede leer, cargar datos o gestionar el espacio. Los cambios quedan auditados.</p></div></div>
+    <section class="card mb"><div class="card-head"><div><h3>Crear usuario</h3><div class="sub">La contraseña debe tener al menos 8 caracteres.</div></div></div><div class="card-body">
+      <form id="userForm" class="form-grid">
+        <label>Nombre<input name="name" required placeholder="Nombre completo"></label>
+        <label>Correo<input name="email" type="email" required placeholder="nombre@institucion.gob.pe"></label>
+        <label>Contraseña<input name="password" type="password" minlength="8" required autocomplete="new-password"></label>
+        <label>Rol<select name="role"><option value="lector">Lector</option><option value="analista">Analista</option><option value="admin">Administrador</option></select></label>
+        <div class="full actions"><button class="btn primary" type="submit">Crear usuario</button></div>
+      </form></div></section>
+    <section class="card"><div class="card-head"><div><h3>Usuarios</h3><div class="sub" id="usersCount">—</div></div></div>
+      <div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Correo</th><th>Rol</th><th>Estado</th><th>Último acceso</th><th></th></tr></thead><tbody id="usersBody">${data.items.map(userRow).join("")}</tbody></table></div>
+    </section>`;
+  $("#usersCount").textContent = `${data.items.length} usuario(s)`;
+  bindUserRows(data.items);
+  $("#userForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const fd = new FormData(event.target);
+    try {
+      await api("/users", { method: "POST", body: Object.fromEntries(fd.entries()) });
+      toast("Usuario creado.", "ok");
+      await renderUsuarios(); await refreshStats();
+    } catch (err) { toast(err.message, "bad"); }
+  };
+}
+function userRow(u) {
+  return `<tr>
+    <td><b>${esc(u.name)}</b>${u.id === state.user.id ? ` <span class="badge info">tú</span>` : ""}</td>
+    <td>${esc(u.email)}</td>
+    <td><select class="user-role" data-user-role="${u.id}" ${u.id === state.user.id ? "disabled" : ""}>
+      ${["lector", "analista", "admin"].map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${roleLabel(r)}</option>`).join("")}
+    </select></td>
+    <td><span class="badge ${u.active ? "ok" : "bad"}">${u.active ? "Activo" : "Inactivo"}</span></td>
+    <td>${fmtDate(u.last_login, true)}</td>
+    <td><div class="actions">
+      ${u.id !== state.user.id ? `<button class="btn small" data-user-toggle="${u.id}" data-active="${u.active ? "1" : "0"}">${u.active ? "Desactivar" : "Activar"}</button><button class="btn small danger" data-user-del="${u.id}">Eliminar</button>` : ""}
+    </div></td></tr>`;
+}
+function bindUserRows(items) {
+  $$("[data-user-role]").forEach((select) => {
+    select.onchange = async () => {
+      try { await api(`/users/${select.dataset.userRole}`, { method: "PATCH", body: { role: select.value } }); toast("Rol actualizado.", "ok"); await renderUsuarios(); }
+      catch (err) { toast(err.message, "bad"); await renderUsuarios(); }
+    };
+  });
+  $$("[data-user-toggle]").forEach((button) => {
+    button.onclick = async () => {
+      try { await api(`/users/${button.dataset.userToggle}`, { method: "PATCH", body: { active: button.dataset.active !== "1" } }); toast("Estado actualizado.", "ok"); await renderUsuarios(); }
+      catch (err) { toast(err.message, "bad"); }
+    };
+  });
+  $$("[data-user-del]").forEach((button) => {
+    button.onclick = async () => {
+      if (!confirm("¿Eliminar este usuario? Si tiene registros, se desactivará para conservar la trazabilidad.")) return;
+      try { const r = await api(`/users/${button.dataset.userDel}`, { method: "DELETE" }); toast(r.message || "Usuario eliminado.", "ok"); await renderUsuarios(); await refreshStats(); }
+      catch (err) { toast(err.message, "bad"); }
+    };
+  });
+}
+
+/* ---------------------------------------------------------------- auditoría */
+async function renderAuditoria() {
+  const data = await api("/audit");
+  $("#page").innerHTML = `<div class="page-head"><div><h2>Auditoría</h2><p>Registro de accesos y cambios administrativos. Solo el rol administrador puede consultarlo.</p></div></div>
+    <section class="card"><div class="card-head"><div><h3>Últimos eventos</h3><div class="sub">${data.items.length} registro(s)</div></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Usuario</th><th>Acción</th><th>Entidad</th><th>Detalle</th><th>IP</th></tr></thead><tbody>
+    ${data.items.length ? data.items.map((a) => `<tr><td class="nowrap">${fmtDate(a.created_at, true)}</td><td>${esc(a.user_name || a.user_email || "—")}</td><td><span class="badge info">${esc(a.action)}</span></td><td>${esc(a.entity || "—")}</td><td>${esc(a.detail || "")}</td><td class="code-pill">${esc(a.ip || "—")}</td></tr>`).join("") : `<tr><td colspan="6" class="empty">Sin eventos.</td></tr>`}
+    </tbody></table></div></section>`;
+}
+
+/* -------------------------------------------------------------------- modal */
+function openModal(title, body, footer = "") {
+  $("#modalTitle").textContent = title;
+  $("#modalBody").innerHTML = body;
+  $("#modalFoot").innerHTML = footer;
+  $("#modal").classList.add("open");
+  $("#modal").setAttribute("aria-hidden", "false");
+  document.body.style.overflow = "hidden";
+}
+function setModalBody(body) { $("#modalBody").innerHTML = body; }
+function closeModal() {
+  $("#modal").classList.remove("open");
+  $("#modal").setAttribute("aria-hidden", "true");
+  document.body.style.overflow = "";
+}
+$("#modal").addEventListener("click", (event) => { if (event.target.id === "modal") closeModal(); });
+$$("[data-close]").forEach((b) => b.addEventListener("click", closeModal));
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeModal(); });
+
+function openPasswordModal() {
+  openModal("Cambiar contraseña", `<form id="pwdForm">
+    <label>Contraseña actual<input name="current" type="password" required autocomplete="current-password"></label>
+    <label>Nueva contraseña<input name="next" type="password" minlength="8" required autocomplete="new-password"></label>
+    <label>Repetir nueva contraseña<input name="repeat" type="password" minlength="8" required autocomplete="new-password"></label>
+    <p class="note">Al cambiarla se cerrarán todas tus sesiones, incluida esta.</p>
+  </form>`, `<button class="btn ghost" type="button" data-close>Cancelar</button><button class="btn primary" id="pwdSave" type="button">Guardar</button>`);
+  $$("[data-close]", $("#modalFoot")).forEach((b) => b.onclick = closeModal);
+  $("#pwdSave").onclick = async () => {
+    const form = $("#pwdForm");
+    const values = new FormData(form);
+    if (values.get("next") !== values.get("repeat")) return toast("Las contraseñas nuevas no coinciden.", "bad");
+    try {
+      await api("/auth/change-password", { method: "POST", body: { current_password: values.get("current"), new_password: values.get("next") } });
+      closeModal();
+      sessionStorage.removeItem(TOKEN_KEY); state.token = ""; state.user = null;
+      toast("Contraseña cambiada. Inicia sesión de nuevo.", "ok");
+      showLogin("Contraseña actualizada. Inicia sesión con la nueva contraseña.");
+    } catch (err) { toast(err.message, "bad"); }
+  };
+}
+
+/* ------------------------------------------------------------------- inicio */
+bootstrap();

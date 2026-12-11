@@ -1,0 +1,977 @@
+"""API del Observatorio de Salud Territorial.
+
+FastAPI + SQLite, sin ORM y sin reentrenamiento automático. Los datos y los
+documentos se centralizan aquí; el dashboard público sigue siendo estático y
+solo cambia cuando se ejecuta su generador de forma deliberada.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .config import Settings
+from .db import db, init_db, now_iso, seed_admin
+from .ingest import DEPARTMENTS, DEPT_BY_CODE, INDICATORS, parse_upload, resolve_department
+from .security import (
+    ROLE_RANK,
+    hash_password,
+    hash_token,
+    is_expired,
+    new_session_token,
+    session_expiry,
+    verify_password,
+)
+from .storage import clean_filename, delete_stored, path_for, save_bytes
+
+log = logging.getLogger("observatorio.api")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_FAILURES = 5
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+
+
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class UserCreateIn(BaseModel):
+    email: str
+    name: str
+    password: str
+    role: str = "lector"
+
+
+class UserPatchIn(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    active: bool | None = None
+    password: str | None = None
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _public_user(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    return {
+        "id": data["id"],
+        "email": data["email"],
+        "name": data["name"],
+        "role": data["role"],
+        "active": bool(data["active"]),
+        "created_at": data["created_at"],
+        "last_login": data.get("last_login"),
+    }
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:80]
+    return (request.client.host if request.client else "")[:80]
+
+
+def _login_key(request: Request, email: str) -> str:
+    return f"{_client_ip(request)}|{email.lower().strip()}"
+
+
+def _check_login_rate(key: str) -> None:
+    now = time.monotonic()
+    attempts = [t for t in _LOGIN_FAILURES.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+    _LOGIN_FAILURES[key] = attempts
+    if len(attempts) >= LOGIN_MAX_FAILURES:
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiados intentos fallidos. Espera unos minutos antes de volver a intentar.",
+        )
+
+
+def _record_login_failure(key: str) -> None:
+    _LOGIN_FAILURES.setdefault(key, []).append(time.monotonic())
+
+
+def _clear_login_failures(key: str) -> None:
+    _LOGIN_FAILURES.pop(key, None)
+
+
+def _bearer(authorization: str | None) -> str | None:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization[7:].strip()
+    return token or None
+
+
+def _current_user(request: Request, authorization: str | None) -> dict[str, Any]:
+    token = _bearer(authorization)
+    if not token:
+        raise HTTPException(status_code=401, detail="Inicia sesión para continuar.")
+    settings: Settings = request.app.state.settings
+    with db(settings) as conn:
+        row = conn.execute(
+            """SELECT u.*, s.expires_at AS session_expires
+               FROM sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token_hash = ?""",
+            (hash_token(token),),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=401, detail="La sesión no es válida.")
+        if not row["active"]:
+            raise HTTPException(status_code=401, detail="La sesión ya no es válida.")
+        if is_expired(row["session_expires"]):
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),))
+            raise HTTPException(status_code=401, detail="La sesión expiró. Inicia sesión de nuevo.")
+        return _public_user(row)
+
+
+def _require_role(user: dict[str, Any], minimum: str) -> None:
+    if ROLE_RANK.get(user["role"], 0) < ROLE_RANK[minimum]:
+        raise HTTPException(status_code=403, detail="No tienes permisos para esta acción.")
+
+
+def _audit(
+    conn: sqlite3.Connection,
+    user_id: int | None,
+    action: str,
+    entity: str = "",
+    entity_id: str = "",
+    detail: str = "",
+    ip: str = "",
+) -> None:
+    conn.execute(
+        """INSERT INTO audit_log (user_id, action, entity, entity_id, detail, ip, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (user_id, action, entity, entity_id, detail[:1000], ip, now_iso()),
+    )
+
+
+def _dataset_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    return {
+        "id": data["id"],
+        "name": data["name"],
+        "description": data["description"],
+        "year": data["year"],
+        "source": data["source"],
+        "status": data["status"],
+        "checksum": data["checksum"],
+        "row_count": data["row_count"],
+        "error_count": data["error_count"],
+        "uploaded_by": data["uploaded_by"],
+        "uploader_name": data.get("uploader_name", ""),
+        "created_at": data["created_at"],
+        "published_at": data.get("published_at"),
+    }
+
+
+def _document_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = dict(row)
+    return {
+        "id": data["id"],
+        "title": data["title"],
+        "authors": data["authors"],
+        "year": data["year"],
+        "territory": data["territory"],
+        "topic": data["topic"],
+        "filename": data["filename"],
+        "content_type": data["content_type"],
+        "size": data["size"],
+        "sha256": data["sha256"],
+        "notes": data["notes"],
+        "uploaded_by": data["uploaded_by"],
+        "uploader_name": data.get("uploader_name", ""),
+        "created_at": data["created_at"],
+    }
+
+
+def _model_payload(settings: Settings) -> dict[str, Any]:
+    path = Path(settings.model_summary_path) if settings.model_summary_path else None
+    if not path or not path.exists():
+        return {
+            "available": False,
+            "message": "Todavía no hay un resumen de evaluación del modelo en el servidor.",
+        }
+    try:
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"available": False, "message": "El resumen del modelo no se pudo leer."}
+    return {
+        "available": True,
+        "source": str(path.relative_to(Path(settings.base_dir).parent)) if path.is_relative_to(Path(settings.base_dir).parent) else str(path),
+        "summary": summary,
+    }
+
+
+def _dataset_year(records: list[dict[str, Any]], requested: int | None) -> int | None:
+    if requested is not None:
+        return requested
+    years = {int(r["year"]) for r in records if r.get("year") is not None}
+    return years.pop() if len(years) == 1 else None
+
+
+def create_app(settings_override: Settings | None = None) -> FastAPI:
+    settings = settings_override or Settings.from_env()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        settings.ensure_dirs()
+        init_db(settings)
+        seed_admin(settings)
+        app.state.settings = settings
+        yield
+
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.version,
+        description="API para centralizar datos, documentos y trazabilidad del Observatorio de Salud Territorial.",
+        lifespan=lifespan,
+        docs_url="/api/docs" if settings.env != "production" else None,
+        redoc_url="/api/redoc" if settings.env != "production" else None,
+    )
+    app.state.settings = settings
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.allowed_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        if settings.env == "production":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return response
+
+    @app.exception_handler(sqlite3.Error)
+    async def sqlite_error_handler(request: Request, exc: sqlite3.Error):
+        log.exception("Error SQLite en %s", request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "No se pudo completar la operación en la base de datos."},
+        )
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        target = STATIC_DIR / "index.html"
+        if not target.exists():
+            raise HTTPException(status_code=503, detail="La interfaz administrativa no está instalada.")
+        return FileResponse(target, media_type="text/html")
+
+    @app.get("/api/health")
+    def health(request: Request):
+        database = "ok"
+        try:
+            with db(settings) as conn:
+                conn.execute("SELECT 1").fetchone()
+        except sqlite3.Error:
+            database = "error"
+        return {
+            "status": "ok" if database == "ok" else "degraded",
+            "service": "observatorio-salud-api",
+            "version": settings.version,
+            "env": settings.env,
+            "database": database,
+            "time": _now(),
+        }
+
+    # ------------------------------------------------------------------ auth
+    @app.post("/api/auth/login")
+    def login(payload: LoginIn, request: Request):
+        email = payload.email.strip().lower()
+        key = _login_key(request, email)
+        _check_login_rate(key)
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+            if row is None or not verify_password(payload.password, row["password_hash"]):
+                _record_login_failure(key)
+                raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
+            if not row["active"]:
+                raise HTTPException(status_code=401, detail="La sesión ya no es válida.")
+            token = new_session_token()
+            expires = session_expiry(settings.session_hours).isoformat()
+            conn.execute(
+                """INSERT INTO sessions (token_hash, user_id, created_at, expires_at, ip, user_agent)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    hash_token(token),
+                    row["id"],
+                    now_iso(),
+                    expires,
+                    _client_ip(request),
+                    request.headers.get("user-agent", "")[:300],
+                ),
+            )
+            conn.execute("UPDATE users SET last_login = ? WHERE id = ?", (now_iso(), row["id"]))
+            _audit(conn, row["id"], "auth.login", "usuario", str(row["id"]), "", _client_ip(request))
+            _clear_login_failures(key)
+            return {
+                "token": token,
+                "token_type": "bearer",
+                "expires_at": expires,
+                "user": _public_user(row),
+            }
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, authorization: str | None = Header(None)):
+        user = _current_user(request, authorization)
+        token = _bearer(authorization) or ""
+        with db(settings) as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),))
+            _audit(conn, user["id"], "auth.logout", "usuario", str(user["id"]), "", _client_ip(request))
+        return {"message": "Sesión cerrada."}
+
+    @app.get("/api/auth/me")
+    def me(request: Request, authorization: str | None = Header(None)):
+        return _current_user(request, authorization)
+
+    @app.post("/api/auth/change-password")
+    def change_password(
+        payload: ChangePasswordIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        with db(settings) as conn:
+            row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+            if row is None or not verify_password(payload.current_password, row["password_hash"]):
+                raise HTTPException(status_code=400, detail="La contraseña actual no es correcta.")
+            try:
+                new_hash = hash_password(payload.new_password)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user["id"]))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+            _audit(conn, user["id"], "auth.change_password", "usuario", str(user["id"]), "", _client_ip(request))
+        return {"message": "Contraseña actualizada. Vuelve a iniciar sesión."}
+
+    # ------------------------------------------------------------------ meta
+    @app.get("/api/meta")
+    def meta(request: Request, authorization: str | None = Header(None)):
+        _current_user(request, authorization)
+        return {
+            "indicators": [
+                {
+                    "key": key,
+                    "label": value["label"],
+                    "short": value["short"],
+                    "unit": value["unit"],
+                    "decimals": value["decimals"],
+                    "annual": value["annual"],
+                    "min": value["min"],
+                    "max": value["max"],
+                }
+                for key, value in INDICATORS.items()
+            ],
+            "departments": [{"ubigeo": code, "name": name} for code, name in DEPARTMENTS],
+            "territories": [{"code": "TODOS", "name": "Todo el país"}]
+            + [{"code": code, "name": name} for code, name in DEPARTMENTS],
+        }
+
+    # ------------------------------------------------------------------ stats
+    @app.get("/api/stats")
+    def stats(request: Request, authorization: str | None = Header(None)):
+        user = _current_user(request, authorization)
+        with db(settings) as conn:
+            counts = {
+                "datasets": conn.execute("SELECT COUNT(*) AS n FROM datasets").fetchone()["n"],
+                "published": conn.execute("SELECT COUNT(*) AS n FROM datasets WHERE status = 'publicado'").fetchone()["n"],
+                "observations": conn.execute("SELECT COUNT(*) AS n FROM observations").fetchone()["n"],
+                "documents": conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"],
+                "documents_bytes": conn.execute("SELECT COALESCE(SUM(size),0) AS n FROM documents").fetchone()["n"],
+                "users": conn.execute("SELECT COUNT(*) AS n FROM users WHERE active = 1").fetchone()["n"],
+                "errors": conn.execute("SELECT COUNT(*) AS n FROM dataset_errors").fetchone()["n"],
+            }
+            last_dataset = conn.execute(
+                """SELECT d.*, u.name AS uploader_name FROM datasets d
+                   LEFT JOIN users u ON u.id = d.uploaded_by
+                   ORDER BY d.created_at DESC LIMIT 1"""
+            ).fetchone()
+            last_document = conn.execute(
+                """SELECT d.*, u.name AS uploader_name FROM documents d
+                   LEFT JOIN users u ON u.id = d.uploaded_by
+                   ORDER BY d.created_at DESC LIMIT 1"""
+            ).fetchone()
+        model = _model_payload(settings)
+        return {
+            "counts": counts,
+            "last_dataset": _dataset_row(last_dataset) if last_dataset else None,
+            "last_document": _document_row(last_document) if last_document else None,
+            "model": {
+                "available": model["available"],
+                "message": model.get("message", ""),
+            },
+            "user": user,
+            "public_dashboard_url": settings.public_dashboard_url,
+        }
+
+    # --------------------------------------------------------------- datasets
+    @app.get("/api/datasets")
+    def list_datasets(
+        request: Request,
+        authorization: str | None = Header(None),
+        limit: int = Query(100, ge=1, le=200),
+    ):
+        _current_user(request, authorization)
+        with db(settings) as conn:
+            rows = conn.execute(
+                """SELECT d.*, u.name AS uploader_name FROM datasets d
+                   LEFT JOIN users u ON u.id = d.uploaded_by
+                   ORDER BY d.created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return {"items": [_dataset_row(row) for row in rows], "count": len(rows)}
+
+    @app.post("/api/datasets", status_code=201)
+    async def upload_dataset(
+        request: Request,
+        authorization: str | None = Header(None),
+        name: str = Form(""),
+        description: str = Form(""),
+        year: str = Form(""),
+        source: str = Form(""),
+        file: UploadFile = File(...),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        filename = clean_filename(file.filename or "datos.csv")
+        if not filename.lower().endswith((".csv", ".xlsx")):
+            raise HTTPException(status_code=422, detail="Formato no soportado. Usa CSV o XLSX.")
+        maximum = settings.max_dataset_mb * 1024 * 1024
+        raw = await file.read(maximum + 1)
+        if len(raw) > maximum:
+            raise HTTPException(status_code=413, detail=f"El archivo supera {settings.max_dataset_mb} MB.")
+        if not raw:
+            raise HTTPException(status_code=422, detail="El archivo está vacío.")
+        try:
+            parsed = parse_upload(filename, raw, default_source=source.strip() or "Carga manual")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not parsed.records:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "No hay filas válidas para importar.", "errors": parsed.errors[:20]},
+            )
+        requested_year: int | None = None
+        if year.strip():
+            try:
+                requested_year = int(year)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="El año debe ser numérico.") from exc
+        dataset_year = _dataset_year(parsed.records, requested_year)
+        dataset_id = "ds_" + uuid.uuid4().hex[:16]
+        stamp = now_iso()
+        checksum = hashlib.sha256(raw).hexdigest()
+        title = (name.strip() or Path(filename).stem)[:160]
+        with db(settings) as conn:
+            conn.execute(
+                """INSERT INTO datasets
+                   (id, name, description, year, source, status, checksum, row_count,
+                    error_count, uploaded_by, created_at)
+                   VALUES (?, ?, ?, ?, ?, 'validado', ?, ?, ?, ?, ?)""",
+                (
+                    dataset_id,
+                    title,
+                    description.strip()[:2000],
+                    dataset_year,
+                    (source.strip() or "Carga manual")[:200],
+                    checksum,
+                    len(parsed.records),
+                    len(parsed.errors),
+                    user["id"],
+                    stamp,
+                ),
+            )
+            if parsed.errors:
+                conn.executemany(
+                    "INSERT INTO dataset_errors (dataset_id, row_number, message) VALUES (?, ?, ?)",
+                    [(dataset_id, None, message[:500]) for message in parsed.errors[:500]],
+                )
+            conn.executemany(
+                """INSERT INTO observations
+                   (dataset_id, ubigeo, department, year, month, indicator, value, source, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        dataset_id,
+                        record["ubigeo"],
+                        DEPT_BY_CODE[record["ubigeo"]],
+                        record["year"],
+                        record["month"],
+                        record["indicator"],
+                        record["value"],
+                        (record.get("source") or "Carga manual")[:200],
+                        stamp,
+                    )
+                    for record in parsed.records
+                ],
+            )
+            _audit(
+                conn,
+                user["id"],
+                "dataset.upload",
+                "dataset",
+                dataset_id,
+                f"{filename} · {len(parsed.records)} filas válidas · {len(parsed.errors)} errores",
+                _client_ip(request),
+            )
+            row = conn.execute(
+                """SELECT d.*, u.name AS uploader_name FROM datasets d
+                   LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.id = ?""",
+                (dataset_id,),
+            ).fetchone()
+        return {
+            "dataset": _dataset_row(row),
+            "valid_rows": len(parsed.records),
+            "errors": parsed.errors[:20],
+            "ignored": parsed.ignored,
+            "duplicates": parsed.duplicates,
+        }
+
+    @app.get("/api/datasets/{dataset_id}")
+    def get_dataset(
+        dataset_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        with db(settings) as conn:
+            row = conn.execute(
+                """SELECT d.*, u.name AS uploader_name FROM datasets d
+                   LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.id = ?""",
+                (dataset_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Dataset no encontrado.")
+            errors = conn.execute(
+                "SELECT row_number, message FROM dataset_errors WHERE dataset_id = ? LIMIT 200",
+                (dataset_id,),
+            ).fetchall()
+            observations = conn.execute(
+                """SELECT ubigeo, department, year, month, indicator, value, source
+                   FROM observations WHERE dataset_id = ?
+                   ORDER BY year, month, ubigeo LIMIT 300""",
+                (dataset_id,),
+            ).fetchall()
+            total = conn.execute(
+                "SELECT COUNT(*) AS n FROM observations WHERE dataset_id = ?", (dataset_id,)
+            ).fetchone()["n"]
+        return {
+            "dataset": _dataset_row(row),
+            "errors": [dict(item) for item in errors],
+            "observations": [dict(item) for item in observations],
+            "observations_total": total,
+        }
+
+    @app.post("/api/datasets/{dataset_id}/publish")
+    def publish_dataset(
+        dataset_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "admin")
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Dataset no encontrado.")
+            conn.execute(
+                "UPDATE datasets SET status = 'publicado', published_at = ? WHERE id = ?",
+                (now_iso(), dataset_id),
+            )
+            _audit(conn, user["id"], "dataset.publish", "dataset", dataset_id, row["name"], _client_ip(request))
+            updated = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+        return _dataset_row(updated)
+
+    @app.delete("/api/datasets/{dataset_id}")
+    def delete_dataset(
+        dataset_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "admin")
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Dataset no encontrado.")
+            conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
+            _audit(conn, user["id"], "dataset.delete", "dataset", dataset_id, row["name"], _client_ip(request))
+        return {"message": "Dataset eliminado."}
+
+    @app.get("/api/datasets/{dataset_id}/observations")
+    def dataset_observations(
+        dataset_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+        limit: int = Query(200, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        with db(settings) as conn:
+            exists = conn.execute("SELECT 1 FROM datasets WHERE id = ?", (dataset_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="Dataset no encontrado.")
+            rows = conn.execute(
+                """SELECT ubigeo, department, year, month, indicator, value, source
+                   FROM observations WHERE dataset_id = ?
+                   ORDER BY year, month, ubigeo LIMIT ? OFFSET ?""",
+                (dataset_id, limit, offset),
+            ).fetchall()
+        return {"items": [dict(item) for item in rows], "limit": limit, "offset": offset}
+
+    # -------------------------------------------------------------- documents
+    @app.get("/api/documents")
+    def list_documents(
+        request: Request,
+        authorization: str | None = Header(None),
+        search: str = Query("", max_length=120),
+        territory: str = Query("", max_length=80),
+        limit: int = Query(100, ge=1, le=200),
+    ):
+        _current_user(request, authorization)
+        clauses = []
+        params: list[Any] = []
+        if search.strip():
+            clauses.append("(d.title LIKE ? OR d.authors LIKE ? OR d.topic LIKE ? OR d.notes LIKE ? OR d.filename LIKE ?)")
+            like = f"%{search.strip()}%"
+            params.extend([like] * 5)
+        if territory.strip():
+            if territory.strip().upper() == "TODOS":
+                clauses.append("d.territory = 'TODOS'")
+            else:
+                code = resolve_department(territory)
+                if not code:
+                    raise HTTPException(status_code=422, detail="Territorio no reconocido.")
+                clauses.append("d.territory = ?")
+                params.append(DEPT_BY_CODE[code])
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        with db(settings) as conn:
+            rows = conn.execute(
+                f"""SELECT d.*, u.name AS uploader_name FROM documents d
+                    LEFT JOIN users u ON u.id = d.uploaded_by
+                    {where} ORDER BY d.created_at DESC LIMIT ?""",
+                params,
+            ).fetchall()
+        return {"items": [_document_row(row) for row in rows], "count": len(rows)}
+
+    @app.post("/api/documents", status_code=201)
+    async def upload_document(
+        request: Request,
+        authorization: str | None = Header(None),
+        title: str = Form(""),
+        authors: str = Form(""),
+        year: str = Form(""),
+        territory: str = Form("TODOS"),
+        topic: str = Form(""),
+        notes: str = Form(""),
+        file: UploadFile = File(...),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        filename = clean_filename(file.filename or "documento")
+        maximum = settings.max_doc_mb * 1024 * 1024
+        raw = await file.read(maximum + 1)
+        if len(raw) > maximum:
+            raise HTTPException(status_code=413, detail=f"El archivo supera {settings.max_doc_mb} MB.")
+        if not raw:
+            raise HTTPException(status_code=422, detail="El archivo está vacío.")
+        territory_value = "TODOS"
+        if territory.strip() and territory.strip().upper() != "TODOS":
+            code = resolve_department(territory)
+            if not code:
+                raise HTTPException(status_code=422, detail="Territorio no reconocido.")
+            territory_value = DEPT_BY_CODE[code]
+        year_value: int | None = None
+        if year.strip():
+            try:
+                year_value = int(year)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="El año debe ser numérico.") from exc
+            if not 1900 <= year_value <= 2035:
+                raise HTTPException(status_code=422, detail="El año debe estar entre 1900 y 2035.")
+        stored = save_bytes(settings, filename, raw)
+        document_id = "doc_" + uuid.uuid4().hex[:16]
+        try:
+            with db(settings) as conn:
+                conn.execute(
+                    """INSERT INTO documents
+                       (id, title, authors, year, territory, topic, filename, content_type,
+                        size, sha256, storage_name, notes, uploaded_by, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        document_id,
+                        (title.strip() or filename)[:200],
+                        authors.strip()[:300],
+                        year_value,
+                        territory_value,
+                        topic.strip()[:160],
+                        filename,
+                        stored.content_type,
+                        stored.size,
+                        stored.sha256,
+                        stored.storage_name,
+                        notes.strip()[:2000],
+                        user["id"],
+                        now_iso(),
+                    ),
+                )
+                _audit(
+                    conn,
+                    user["id"],
+                    "document.upload",
+                    "documento",
+                    document_id,
+                    f"{filename} · {stored.size} bytes",
+                    _client_ip(request),
+                )
+                row = conn.execute(
+                    """SELECT d.*, u.name AS uploader_name FROM documents d
+                       LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.id = ?""",
+                    (document_id,),
+                ).fetchone()
+        except Exception:
+            delete_stored(settings, stored.storage_name)
+            raise
+        return _document_row(row)
+
+    @app.get("/api/documents/{document_id}/download")
+    def download_document(
+        document_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Documento no encontrado.")
+        path = path_for(settings, row["storage_name"])
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="El archivo ya no está en el servidor.")
+        return FileResponse(
+            path,
+            media_type=row["content_type"] or "application/octet-stream",
+            filename=row["filename"],
+        )
+
+    @app.delete("/api/documents/{document_id}")
+    def delete_document(
+        document_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "admin")
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Documento no encontrado.")
+            conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            _audit(
+                conn, user["id"], "document.delete", "documento", document_id,
+                row["filename"], _client_ip(request),
+            )
+        delete_stored(settings, row["storage_name"])
+        return {"message": "Documento eliminado."}
+
+    # ------------------------------------------------------------------ model
+    @app.get("/api/model/status")
+    def model_status(request: Request, authorization: str | None = Header(None)):
+        _current_user(request, authorization)
+        return _model_payload(settings)
+
+    # ------------------------------------------------------------------ users
+    @app.get("/api/users")
+    def list_users(request: Request, authorization: str | None = Header(None)):
+        user = _current_user(request, authorization)
+        _require_role(user, "admin")
+        with db(settings) as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY created_at").fetchall()
+        return {"items": [_public_user(row) for row in rows]}
+
+    @app.post("/api/users", status_code=201)
+    def create_user(
+        payload: UserCreateIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        admin = _current_user(request, authorization)
+        _require_role(admin, "admin")
+        email = payload.email.strip().lower()
+        name = payload.name.strip()
+        if not EMAIL_RE.match(email):
+            raise HTTPException(status_code=422, detail="El correo no es válido.")
+        if not name:
+            raise HTTPException(status_code=422, detail="El nombre es obligatorio.")
+        if payload.role not in ROLE_RANK:
+            raise HTTPException(status_code=422, detail="Rol no válido.")
+        try:
+            password_hash = hash_password(payload.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            with db(settings) as conn:
+                cursor = conn.execute(
+                    """INSERT INTO users (email, name, password_hash, role, active, created_at)
+                       VALUES (?, ?, ?, ?, 1, ?)""",
+                    (email, name[:120], password_hash, payload.role, now_iso()),
+                )
+                new_id = cursor.lastrowid
+                _audit(conn, admin["id"], "user.create", "usuario", str(new_id), email, _client_ip(request))
+                row = conn.execute("SELECT * FROM users WHERE id = ?", (new_id,)).fetchone()
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="Ya existe un usuario con ese correo.") from exc
+        return _public_user(row)
+
+    @app.patch("/api/users/{user_id}")
+    def update_user(
+        user_id: int,
+        payload: UserPatchIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        admin = _current_user(request, authorization)
+        _require_role(admin, "admin")
+        with db(settings) as conn:
+            target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+            if payload.active is False and user_id == admin["id"]:
+                raise HTTPException(status_code=400, detail="No puedes desactivar tu propia cuenta.")
+            if payload.role is not None:
+                if payload.role not in ROLE_RANK:
+                    raise HTTPException(status_code=422, detail="Rol no válido.")
+                if target["role"] == "admin" and payload.role != "admin":
+                    admins = conn.execute(
+                        "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1"
+                    ).fetchone()["n"]
+                    if admins <= 1:
+                        raise HTTPException(status_code=400, detail="Debe quedar al menos un administrador activo.")
+            updates: list[str] = []
+            params: list[Any] = []
+            if payload.name is not None:
+                name = payload.name.strip()
+                if not name:
+                    raise HTTPException(status_code=422, detail="El nombre no puede estar vacío.")
+                updates.append("name = ?")
+                params.append(name[:120])
+            if payload.role is not None:
+                updates.append("role = ?")
+                params.append(payload.role)
+            if payload.active is not None:
+                updates.append("active = ?")
+                params.append(1 if payload.active else 0)
+            if payload.password is not None:
+                try:
+                    updates.append("password_hash = ?")
+                    params.append(hash_password(payload.password))
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            if updates:
+                params.append(user_id)
+                conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = ?", params)
+                _audit(
+                    conn, admin["id"], "user.update", "usuario", str(user_id),
+                    ", ".join(updates), _client_ip(request),
+                )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _public_user(row)
+
+    @app.delete("/api/users/{user_id}")
+    def delete_user(
+        user_id: int,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        admin = _current_user(request, authorization)
+        _require_role(admin, "admin")
+        if user_id == admin["id"]:
+            raise HTTPException(status_code=400, detail="No puedes eliminar tu propia cuenta.")
+        with db(settings) as conn:
+            target = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if target is None:
+                raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+            if target["role"] == "admin":
+                admins = conn.execute(
+                    "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1"
+                ).fetchone()["n"]
+                if admins <= 1:
+                    raise HTTPException(status_code=400, detail="Debe quedar al menos un administrador activo.")
+            references = (
+                conn.execute("SELECT COUNT(*) AS n FROM datasets WHERE uploaded_by = ?", (user_id,)).fetchone()["n"]
+                + conn.execute("SELECT COUNT(*) AS n FROM documents WHERE uploaded_by = ?", (user_id,)).fetchone()["n"]
+            )
+            if references:
+                conn.execute("UPDATE users SET active = 0 WHERE id = ?", (user_id,))
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                _audit(conn, admin["id"], "user.deactivate", "usuario", str(user_id), target["email"], _client_ip(request))
+                return {"message": "El usuario tiene registros asociados; se desactivó en lugar de eliminarse.", "deactivated": True}
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            _audit(conn, admin["id"], "user.delete", "usuario", str(user_id), target["email"], _client_ip(request))
+        return {"message": "Usuario eliminado.", "deactivated": False}
+
+    # ------------------------------------------------------------------ audit
+    @app.get("/api/audit")
+    def audit_log(
+        request: Request,
+        authorization: str | None = Header(None),
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        admin = _current_user(request, authorization)
+        _require_role(admin, "admin")
+        with db(settings) as conn:
+            rows = conn.execute(
+                """SELECT a.*, u.email AS user_email, u.name AS user_name
+                   FROM audit_log a LEFT JOIN users u ON u.id = a.user_id
+                   ORDER BY a.created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return {"items": [dict(row) for row in rows]}
+
+    return app
+
+
+app = create_app()
