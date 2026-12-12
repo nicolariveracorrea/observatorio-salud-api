@@ -72,7 +72,7 @@ function roleLabel(role) {
   return { admin: "Administrador", analista: "Analista", lector: "Lector" }[role] || role || "—";
 }
 function findingStatusLabel(status) {
-  return { nuevo: "Nuevo", guardado: "Guardado", descartado: "Descartado" }[status] || status || "—";
+  return { nuevo: "Nuevo", guardado: "Guardado en Documentos", descartado: "Descartado" }[status] || status || "—";
 }
 function runStatusLabel(status) {
   return { running: "En curso", ok: "Completado", error: "Error" }[status] || status || "—";
@@ -580,11 +580,11 @@ async function renderRadar() {
   $("#page").innerHTML = `
     <div class="page-head">
       <div><h2>Radar de evidencia</h2>
-      <p>Búsqueda autónoma de estudios y noticias sobre salud territorial. El bot consulta fuentes públicas con temas predefinidos y guarda los hallazgos para revisión humana.</p></div>
+      <p>Búsqueda autónoma de estudios y noticias sobre salud territorial. El bot consulta fuentes públicas con temas predefinidos y guarda automáticamente sus hallazgos en Documentos para revisión humana.</p></div>
       <div class="actions">${canManage ? `<button class="btn primary" id="radarRun" type="button">Ejecutar ahora</button>` : ""}</div>
     </div>
     <div id="radarStatus"><div class="card"><div class="card-body"><div class="empty">Cargando estado del bot…</div></div></div></div>
-    <div class="banner radar-banner"><div class="b-ico">i</div><div><b>Revisión humana obligatoria.</b>Los hallazgos son resúmenes automáticos para revisión. No modifican el modelo, el índice ni los datos del dashboard.</div></div>
+    <div class="banner radar-banner"><div class="b-ico">i</div><div><b>El bot guarda solo sus hallazgos en Documentos.</b>Los resúmenes son automáticos y requieren revisión humana. No modifican el modelo, el índice ni los datos del dashboard.</div></div>
     <section class="card">
       <div class="card-head">
         <div><h3>Hallazgos</h3><div class="sub" id="radarCount">—</div></div>
@@ -678,7 +678,7 @@ function renderRadarStatus(status, counts) {
           <div><small>Modelo de resumen</small><b>${esc(status.model)}</b></div>
           <div><small>Último run</small><b>${esc(lastText)}</b><span>${esc(lastDetail)}</span></div>
           <div><small>Próximo run</small><b>${esc(nextText)}</b></div>
-          <div><small>Hallazgos</small><b>${fmtNum(counts.nuevo)} nuevos · ${fmtNum(counts.guardado)} guardados</b><span>${fmtNum(counts.descartado)} descartados</span></div>
+          <div><small>Hallazgos</small><b>${fmtNum(counts.nuevo)} nuevos · ${fmtNum(counts.guardado)} en Documentos</b><span>${fmtNum(counts.descartado)} descartados</span></div>
         </div>
         ${message}
         ${disabledNote}
@@ -710,7 +710,7 @@ function radarFindingCard(finding) {
     .join("");
   const actions = canManage
     ? `<div class="radar-actions">
-        ${finding.status !== "guardado" ? `<button class="btn small" type="button" data-radar-save="${esc(finding.id)}">Guardar</button>` : ""}
+        ${finding.status === "nuevo" ? `<button class="btn small" type="button" data-radar-save="${esc(finding.id)}">Guardar</button>` : ""}
         ${finding.status !== "descartado" ? `<button class="btn small danger" type="button" data-radar-dismiss="${esc(finding.id)}">Descartar</button>` : ""}
       </div>`
     : "";
@@ -755,7 +755,7 @@ function renderRadarFindings(items, total, counts) {
 async function setRadarFindingStatus(id, status) {
   try {
     await api(`/bot/findings/${id}`, { method: "PATCH", body: { status } });
-    toast(status === "guardado" ? "Hallazgo guardado." : "Hallazgo descartado.", "ok");
+    toast(status === "guardado" ? "Hallazgo guardado en Documentos." : "Hallazgo descartado.", "ok");
     await loadRadar({ silent: true });
   } catch (error) {
     toast(error.message, "bad");
