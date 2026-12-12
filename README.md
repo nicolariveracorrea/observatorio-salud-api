@@ -12,7 +12,7 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`.
-- Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA y revisión humana.
+- Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA, autoguardado de cada hallazgo en Documentos y revisión humana.
 - Auditoría de accesos y cambios.
 - Tests de API con `pytest` y `TestClient`.
 
@@ -173,7 +173,9 @@ Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estric
 
 ### Autonomía y persistencia
 
-- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 5 minutos y ejecuta cuando pasaron las horas configuradas (12 por defecto).
+- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 5 minutos y ejecuta cuando pasaron las horas configuradas (5 por defecto).
+- Cada hallazgo nuevo se guarda automáticamente como documento Markdown en **Documentos** (autor `Radar del bot · PubMed/Google News`), sin pulsar Guardar. El volcado es idempotente por SHA-256: no duplica documentos. Si falla, el hallazgo queda `nuevo` y el run continúa.
+- Al iniciar el servicio se vuelcan a Documentos los hallazgos que hayan quedado pendientes.
 - La tarea se cancela al apagar el servicio. Las ejecuciones que quedan colgadas por un reinicio se marcan como error.
 - `bot_runs` guarda cada ejecución y `bot_findings` cada hallazgo con estado `nuevo`, `guardado` o `descartado`. Los hallazgos nunca se borran solos.
 - Las acciones `bot.run` y `bot.finding.update` quedan en auditoría.
@@ -186,7 +188,7 @@ Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estric
 | `OBS_NVIDIA_MODEL` | Modelo primario (por defecto `minimaxai/minimax-m3.1-flash`). |
 | `OBS_NVIDIA_FALLBACK_MODEL` | Modelo de respaldo (por defecto `mistralai/mistral-large-4-1t-a52b`). |
 | `OBS_BOT_ENABLED` | `1`/`0`. Por defecto se activa si hay clave; en tests queda apagado. |
-| `OBS_BOT_INTERVAL_HOURS` | Intervalo entre búsquedas automáticas (12 por defecto). |
+| `OBS_BOT_INTERVAL_HOURS` | Intervalo entre búsquedas automáticas (5 por defecto). |
 | `OBS_BOT_MAX_ITEMS` | Máximo de hallazgos nuevos resumidos por ejecución (8 por defecto). |
 | `OBS_BOT_AUTORUN` | `1`/`0`. Permite desactivar solo la ejecución automática y conservar el botón manual. |
 

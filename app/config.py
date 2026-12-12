@@ -111,7 +111,7 @@ class Settings:
         or "mistralai/mistral-large-4-1t-a52b"
     )
     bot_enabled: bool | None = field(default_factory=lambda: _env_optional_bool("OBS_BOT_ENABLED"))
-    bot_interval_hours: int = field(default_factory=lambda: _env_int("OBS_BOT_INTERVAL_HOURS", 12))
+    bot_interval_hours: int = field(default_factory=lambda: _env_int("OBS_BOT_INTERVAL_HOURS", 5))
     bot_max_items: int = field(default_factory=lambda: _env_int("OBS_BOT_MAX_ITEMS", 8))
     bot_autorun: bool = field(default_factory=lambda: _env_bool("OBS_BOT_AUTORUN", True))
 

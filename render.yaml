@@ -29,6 +29,8 @@ services:
       - key: OBS_BOT_ENABLED
         value: "1"
       - key: OBS_BOT_INTERVAL_HOURS
-        value: "12"
+        value: "5"
       - key: OBS_BOT_MAX_ITEMS
         value: "8"
+      - key: OBS_BOT_AUTORUN
+        value: "1"

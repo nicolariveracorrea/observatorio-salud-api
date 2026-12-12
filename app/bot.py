@@ -26,6 +26,7 @@ import httpx
 
 from .config import Settings
 from .db import db, init_db, now_iso
+from .storage import delete_stored, save_bytes
 
 log = logging.getLogger("observatorio.bot")
 
@@ -685,6 +686,184 @@ def mark_stale_runs(settings: Settings) -> None:
         )
 
 
+RADAR_NOTE = (
+    "Generado automáticamente por el Radar del bot. Requiere revisión humana; "
+    "no entrena el modelo ni cambia el índice."
+)
+
+
+def _slugify(value: Any, limit: int = 60) -> str:
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = re.sub(r"[^a-zA-Z0-9]+", "-", text).strip("-").lower()
+    return text[:limit].strip("-") or "hallazgo"
+
+
+def _finding_year(value: Any) -> int | None:
+    match = re.search(r"(19|20)\d{2}", str(value or ""))
+    if not match:
+        return None
+    year = int(match.group(0))
+    return year if 1900 <= year <= 2035 else None
+
+
+def _finding_source_label(source: Any) -> str:
+    return {"pubmed": "PubMed", "news": "Google News"}.get(str(source or ""), "Fuente externa")
+
+
+def _finding_markdown(finding: dict[str, Any]) -> bytes:
+    """Documento Markdown legible para la biblioteca de Documentos."""
+    title = _clean_text(finding.get("title"), 400) or "Hallazgo sin título"
+    source = _finding_source_label(finding.get("source"))
+    published = _clean_text(finding.get("published"), 80) or "desconocida"
+    url = _clean_text(finding.get("url"), 1200)
+    doi = _clean_text(finding.get("doi"), 200)
+    topic = _clean_text(finding.get("topic"), 80) or "otros"
+    territory = _clean_text(finding.get("territory"), 80) or "Global"
+    evidence_type = _clean_text(finding.get("evidence_type"), 80) or "estudio"
+    relevance = int(finding.get("relevance") or 0)
+    summary = _clean_text(finding.get("summary"), 3000) or "(sin resumen disponible)"
+    key_finding = _clean_text(finding.get("key_finding"), 1000) or "(sin hallazgo clave)"
+    caveat = _clean_text(finding.get("caveat"), 1000) or "Revisa la fuente original antes de citarlo."
+    lines = [
+        f"# Radar: {title}",
+        "",
+        f"- **Fuente:** {source}",
+        f"- **Fecha:** {published}",
+        f"- **URL:** {url or 'no disponible'}",
+        f"- **DOI:** {doi or 'no disponible'}",
+        f"- **Tema:** {topic}",
+        f"- **Territorio:** {territory}",
+        f"- **Tipo de evidencia:** {evidence_type}",
+        f"- **Relevancia:** {relevance}/100",
+        "",
+        "## Resumen",
+        "",
+        summary,
+        "",
+        "## Hallazgo clave",
+        "",
+        key_finding,
+        "",
+        "## Cautela",
+        "",
+        caveat,
+        "",
+        "---",
+        "",
+        RADAR_NOTE,
+        "",
+    ]
+    return "\n".join(lines).encode("utf-8")
+
+
+def _save_finding_document(settings: Settings, finding: dict[str, Any]) -> bool:
+    """Guarda un hallazgo del bot como documento Markdown, sin duplicar por SHA-256.
+
+    Devuelve True si el hallazgo quedó asociado a un documento de la biblioteca.
+    Si no hay un administrador activo o falla el almacenamiento, devuelve False
+    y el bot continúa.
+    """
+    data = dict(finding)
+    finding_id = str(data.get("id") or "")
+    if not finding_id:
+        return False
+    try:
+        with db(settings) as conn:
+            admin = conn.execute(
+                "SELECT id FROM users WHERE role = 'admin' AND active = 1 ORDER BY id LIMIT 1"
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001 - el bot no debe caerse por Documentos
+        log.warning("No se pudo consultar el administrador para Documentos (%s)", type(exc).__name__)
+        return False
+    if admin is None:
+        return False
+    admin_id = int(admin["id"])
+
+    raw = _finding_markdown(data)
+    sha256 = hashlib.sha256(raw).hexdigest()
+    stamp = now_iso()
+    try:
+        with db(settings) as conn:
+            existing = conn.execute(
+                "SELECT id FROM documents WHERE sha256 = ? LIMIT 1", (sha256,)
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE bot_findings SET status = 'guardado', updated_at = ? WHERE id = ?",
+                    (stamp, finding_id),
+                )
+                return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("No se pudo comprobar el documento del hallazgo (%s)", type(exc).__name__)
+        return False
+
+    slug = _slugify(data.get("title"))
+    filename = f"radar-bot-{slug}.md"[:180]
+    stored = None
+    try:
+        stored = save_bytes(settings, filename, raw)
+        document_id = "doc_" + uuid.uuid4().hex[:16]
+        with db(settings) as conn:
+            conn.execute(
+                """INSERT INTO documents
+                   (id, title, authors, year, territory, topic, filename, content_type,
+                    size, sha256, storage_name, notes, uploaded_by, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    document_id,
+                    f"Radar: {_clean_text(data.get('title'), 180) or 'Hallazgo'}"[:200],
+                    "Radar del bot · PubMed/Google News",
+                    _finding_year(data.get("published")),
+                    _clean_text(data.get("territory"), 80) or "Global",
+                    _clean_text(data.get("topic"), 160) or "otros",
+                    filename,
+                    stored.content_type,
+                    stored.size,
+                    stored.sha256,
+                    stored.storage_name,
+                    RADAR_NOTE,
+                    admin_id,
+                    stamp,
+                ),
+            )
+            conn.execute(
+                "UPDATE bot_findings SET status = 'guardado', updated_at = ? WHERE id = ?",
+                (stamp, finding_id),
+            )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.warning("No se pudo guardar el hallazgo en Documentos (%s)", type(exc).__name__)
+        if stored is not None:
+            delete_stored(settings, stored.storage_name)
+        return False
+
+
+def backfill_finding_documents(settings: Settings) -> int:
+    """Sube a Documentos los hallazgos pendientes. Idempotente por SHA-256."""
+    init_db(settings)
+    try:
+        with db(settings) as conn:
+            rows = conn.execute(
+                "SELECT * FROM bot_findings WHERE status = 'nuevo' ORDER BY created_at"
+            ).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("No se pudo leer hallazgos para el volcado inicial (%s)", type(exc).__name__)
+        return 0
+    saved = 0
+    for row in rows:
+        try:
+            if _save_finding_document(settings, finding_row(row)):
+                saved += 1
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Hallazgo no volcado a Documentos (%s)", type(exc).__name__
+            )
+    if saved:
+        log.info("Volcado inicial: %s hallazgo(s) guardados en Documentos.", saved)
+    return saved
+
+
 async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, Any]:
     """Ejecuta una pasada completa del bot y devuelve un resumen."""
     init_db(settings)
@@ -701,11 +880,19 @@ async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, An
             )
     if not settings.bot_enabled:
         _finish_run(settings, run_id, "ok", 0, 0, 0, "El bot está desactivado.")
-        return {"run_id": run_id, "status": "ok", "found": 0, "new_count": 0, "errors_count": 0}
+        return {
+            "run_id": run_id,
+            "status": "ok",
+            "found": 0,
+            "new_count": 0,
+            "documents_saved": 0,
+            "errors_count": 0,
+        }
 
     found = 0
     new_count = 0
     errors = 0
+    documents_saved = 0
     message = ""
     try:
         items, fetch_errors = await asyncio.to_thread(collect_sources, settings)
@@ -728,6 +915,7 @@ async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, An
                 summary = _fallback_summary(item, "error al resumir")
             stamp = now_iso()
             finding_id = "find_" + uuid.uuid4().hex[:16]
+            saved_row = None
             with db(settings) as conn:
                 cursor = conn.execute(
                     """INSERT OR IGNORE INTO bot_findings
@@ -760,13 +948,47 @@ async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, An
                 )
                 if cursor.rowcount > 0:
                     new_count += 1
+                    saved_row = conn.execute(
+                        "SELECT * FROM bot_findings WHERE id = ?", (finding_id,)
+                    ).fetchone()
+            # Autoguardado: el hallazgo nuevo se sube a Documentos sin pulsar Guardar.
+            if saved_row is not None:
+                try:
+                    if _save_finding_document(settings, finding_row(saved_row)):
+                        documents_saved += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    log.warning(
+                        "Autoguardado falló para un hallazgo (%s); el run continúa",
+                        type(exc).__name__,
+                    )
+        # Reintento final para los que hayan quedado pendientes en este u otro run.
+        try:
+            with db(settings) as conn:
+                pending = conn.execute(
+                    "SELECT * FROM bot_findings WHERE status = 'nuevo' ORDER BY created_at"
+                ).fetchall()
+            for row in pending:
+                try:
+                    if _save_finding_document(settings, finding_row(row)):
+                        documents_saved += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors += 1
+                    log.warning(
+                        "Autoguardado final falló para un hallazgo (%s)",
+                        type(exc).__name__,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            log.warning("No se pudo revisar hallazgos pendientes (%s)", type(exc).__name__)
         status = "ok"
         if fetch_errors and found == 0:
             status = "error"
             message = "No se pudo consultar ninguna fuente. Revisa la conexión o los logs."
         elif new_count:
             message = (
-                f"{found} resultados encontrados; {new_count} hallazgos nuevos para revisión."
+                f"{found} resultados encontrados; {new_count} hallazgos nuevos. "
+                f"{documents_saved} guardados en Documentos para revisión."
             )
         else:
             message = f"{found} resultados encontrados; sin novedades sin revisar."
@@ -777,6 +999,7 @@ async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, An
             "status": status,
             "found": found,
             "new_count": new_count,
+            "documents_saved": documents_saved,
             "errors_count": errors,
         }
     except asyncio.CancelledError:
@@ -806,6 +1029,7 @@ async def run_bot(settings: Settings, run_id: str | None = None) -> dict[str, An
             "status": "error",
             "found": found,
             "new_count": new_count,
+            "documents_saved": documents_saved,
             "errors_count": errors + 1,
         }
 

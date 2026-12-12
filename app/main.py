@@ -30,6 +30,8 @@ from .bot import (
     BotBusyError,
     BotDisabledError,
     BotManager,
+    _save_finding_document,
+    backfill_finding_documents,
     counts as bot_counts,
     finding_row,
     latest_run,
@@ -256,6 +258,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         init_db(settings)
         seed_admin(settings)
         mark_stale_runs(settings)
+        try:
+            backfill_finding_documents(settings)
+        except Exception:  # noqa: BLE001 - el volcado no debe impedir el arranque
+            log.exception("No se pudieron volcar los hallazgos del bot a Documentos")
         app.state.settings = settings
         app.state.bot = bot_manager
         bot_manager.start_autorun()
@@ -933,6 +939,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             ).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="Hallazgo no encontrado.")
+            if payload.status == "guardado":
+                # Fallback manual: si el autoguardado falló, Guardar también crea el documento.
+                try:
+                    _save_finding_document(settings, finding_row(row))
+                except Exception:  # noqa: BLE001 - no bloquea el cambio de estado
+                    log.warning("No se pudo guardar el hallazgo manual en Documentos")
             conn.execute(
                 "UPDATE bot_findings SET status = ?, updated_at = ? WHERE id = ?",
                 (payload.status, now_iso(), finding_id),

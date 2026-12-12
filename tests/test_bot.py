@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from pathlib import Path
 
@@ -10,8 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import bot as bot_module
-from app.bot import fingerprint, run_bot
+from app.bot import backfill_finding_documents, fingerprint, run_bot
 from app.config import Settings
+from app.db import db
 from app.main import create_app
 
 ADMIN_EMAIL = "admin@test.local"
@@ -33,7 +35,7 @@ def settings(tmp_path: Path) -> Settings:
         nvidia_model="test/modelo",
         nvidia_fallback_model="test/respaldo",
         bot_max_items=8,
-        bot_interval_hours=12,
+        bot_interval_hours=5,
     )
 
 
@@ -138,7 +140,7 @@ def test_bot_run_inserts_and_deduplicates(client: TestClient, settings: Settings
     assert listed.status_code == 200, listed.text
     body = listed.json()
     assert body["count"] == 2
-    assert body["counts"] == {"nuevo": 2, "guardado": 0, "descartado": 0}
+    assert body["counts"] == {"nuevo": 0, "guardado": 2, "descartado": 0}
     assert all(item["summary_generated"] is True for item in body["items"])
     assert {item["source"] for item in body["items"]} == {"pubmed", "news"}
 
@@ -146,6 +148,7 @@ def test_bot_run_inserts_and_deduplicates(client: TestClient, settings: Settings
     assert second["status"] == "ok"
     assert second["found"] == 2
     assert second["new_count"] == 0
+    assert second["documents_saved"] == 0
     assert client.get("/api/bot/findings", headers=headers).json()["count"] == 2
 
 
@@ -165,11 +168,12 @@ def test_bot_status_list_patch_and_permissions(
     assert status_body["enabled"] is True
     assert status_body["model"] == "test/modelo"
     assert status_body["running"] is False
-    assert status_body["counts"]["nuevo"] == 2
+    assert status_body["interval_hours"] == 5
+    assert status_body["counts"]["guardado"] == 2
     assert status_body["last_run"]["status"] == "ok"
 
     filtered = client.get(
-        "/api/bot/findings", headers=lector, params={"status": "nuevo", "search": "PM2.5"}
+        "/api/bot/findings", headers=lector, params={"status": "guardado", "search": "PM2.5"}
     )
     assert filtered.status_code == 200
     assert filtered.json()["count"] == 1
@@ -194,10 +198,10 @@ def test_bot_status_list_patch_and_permissions(
     assert missing.status_code == 404
 
     changed = client.patch(
-        f"/api/bot/findings/{finding_id}", headers=analista, json={"status": "guardado"}
+        f"/api/bot/findings/{finding_id}", headers=analista, json={"status": "descartado"}
     )
     assert changed.status_code == 200, changed.text
-    assert changed.json()["status"] == "guardado"
+    assert changed.json()["status"] == "descartado"
     assert changed.json()["updated_at"]
     assert client.get("/api/bot/status", headers=lector).json()["counts"]["guardado"] == 1
 
@@ -251,6 +255,56 @@ def test_disabled_bot_does_not_touch_network(client: TestClient, settings: Setti
     assert result["status"] == "ok"
     assert result["found"] == 0
     assert result["new_count"] == 0
+
+
+def test_bot_autosaves_documents_and_is_idempotent(
+    client: TestClient, settings: Settings, fake_sources
+):
+    first = asyncio.run(run_bot(settings))
+    assert first["status"] == "ok"
+    assert first["new_count"] == 2
+    assert first["documents_saved"] == 2
+
+    with db(settings) as conn:
+        docs = conn.execute("SELECT * FROM documents ORDER BY title").fetchall()
+        statuses = {
+            row["status"] for row in conn.execute("SELECT status FROM bot_findings").fetchall()
+        }
+    assert len(docs) == 2
+    assert statuses == {"guardado"}
+    for doc in docs:
+        assert doc["title"].startswith("Radar: ")
+        assert doc["authors"] == "Radar del bot · PubMed/Google News"
+        assert "revisión humana" in doc["notes"]
+        assert "no entrena el modelo" in doc["notes"]
+        assert doc["filename"].startswith("radar-bot-")
+        assert doc["filename"].endswith(".md")
+        raw = (settings.storage_dir / doc["storage_name"]).read_bytes()
+        assert raw.startswith(b"# Radar:")
+        assert hashlib.sha256(raw).hexdigest() == doc["sha256"]
+        assert doc["size"] == len(raw)
+
+    second = asyncio.run(run_bot(settings))
+    assert second["status"] == "ok"
+    assert second["new_count"] == 0
+    assert second["documents_saved"] == 0
+    with db(settings) as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"] == 2
+
+    # El volcado de arranque también es idempotente por SHA-256.
+    with db(settings) as conn:
+        conn.execute(
+            "UPDATE bot_findings SET status = 'nuevo' WHERE id = (SELECT id FROM bot_findings LIMIT 1)"
+        )
+    assert backfill_finding_documents(settings) == 1
+    with db(settings) as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"] == 2
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM bot_findings WHERE status = 'nuevo'"
+            ).fetchone()["n"]
+            == 0
+        )
 
 
 def test_settings_repr_hides_secrets(settings: Settings):
