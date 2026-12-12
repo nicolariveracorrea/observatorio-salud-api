@@ -9,6 +9,13 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BASE_DIR.parent
 
+try:  # python-dotenv es opcional: si falta, se usan solo variables del entorno.
+    from dotenv import load_dotenv
+
+    load_dotenv(BASE_DIR / ".env")
+except ImportError:  # pragma: no cover - depende del entorno de instalación
+    pass
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
@@ -18,6 +25,20 @@ def _env_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "si", "sí", "on"}
+
+
+def _env_optional_bool(name: str) -> bool | None:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    return raw.strip().lower() in {"1", "true", "yes", "si", "sí", "on"}
 
 
 def _env_path(name: str, default: Path) -> Path:
@@ -56,7 +77,9 @@ class Settings:
     storage_dir: Path | None = None
     admin_email: str = field(default_factory=lambda: os.getenv("OBS_ADMIN_EMAIL", "admin@observatorio.local"))
     admin_name: str = field(default_factory=lambda: os.getenv("OBS_ADMIN_NAME", "Administrador"))
-    admin_password: str | None = field(default_factory=lambda: os.getenv("OBS_ADMIN_PASSWORD") or None)
+    admin_password: str | None = field(
+        default_factory=lambda: os.getenv("OBS_ADMIN_PASSWORD") or None, repr=False
+    )
     session_hours: int = field(default_factory=lambda: _env_int("OBS_SESSION_HOURS", 12))
     max_dataset_mb: int = field(default_factory=lambda: _env_int("OBS_MAX_DATASET_MB", 10))
     max_doc_mb: int = field(default_factory=lambda: _env_int("OBS_MAX_DOC_MB", 25))
@@ -73,6 +96,24 @@ class Settings:
             PROJECT_ROOT / "13_Auditoria_Predictiva" / "resultados" / "resumen.json",
         )
     )
+    nvidia_api_key: str | None = field(
+        default_factory=lambda: (os.getenv("OBS_NVIDIA_API_KEY") or "").strip() or None,
+        repr=False,
+    )
+    nvidia_model: str = field(
+        default_factory=lambda: os.getenv("OBS_NVIDIA_MODEL", "minimaxai/minimax-m3.1-flash").strip()
+        or "minimaxai/minimax-m3.1-flash"
+    )
+    nvidia_fallback_model: str = field(
+        default_factory=lambda: os.getenv(
+            "OBS_NVIDIA_FALLBACK_MODEL", "mistralai/mistral-large-4-1t-a52b"
+        ).strip()
+        or "mistralai/mistral-large-4-1t-a52b"
+    )
+    bot_enabled: bool | None = field(default_factory=lambda: _env_optional_bool("OBS_BOT_ENABLED"))
+    bot_interval_hours: int = field(default_factory=lambda: _env_int("OBS_BOT_INTERVAL_HOURS", 12))
+    bot_max_items: int = field(default_factory=lambda: _env_int("OBS_BOT_MAX_ITEMS", 8))
+    bot_autorun: bool = field(default_factory=lambda: _env_bool("OBS_BOT_AUTORUN", True))
 
     def __post_init__(self) -> None:
         self.base_dir = Path(self.base_dir).expanduser().resolve()
@@ -91,6 +132,14 @@ class Settings:
             )
         else:
             self.model_summary_path = Path(self.model_summary_path).expanduser().resolve()
+        if self.bot_enabled is None:
+            # Por defecto el bot se activa solo si hay clave de NVIDIA. En tests
+            # (env="test") queda apagado para no lanzar red sin querer.
+            self.bot_enabled = self.env != "test" and bool(self.nvidia_api_key)
+        else:
+            self.bot_enabled = bool(self.bot_enabled)
+        self.bot_interval_hours = max(1, int(self.bot_interval_hours))
+        self.bot_max_items = max(1, min(int(self.bot_max_items), 30))
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -283,7 +283,7 @@ def _read_xlsx(data: bytes) -> tuple[list[str], list[list[Any]]]:
         raise ValueError("Este servidor no tiene openpyxl instalado; sube un CSV.")
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
-        sheet = workbook.active
+        sheet = workbook["Base_datos"] if "Base_datos" in workbook.sheetnames else workbook.active
         raw_rows = []
         for row in sheet.iter_rows(values_only=True):
             raw_rows.append(["" if cell is None else cell for cell in row])

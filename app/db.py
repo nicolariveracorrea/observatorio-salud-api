@@ -110,6 +110,46 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS bot_runs (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'error')),
+    model TEXT NOT NULL DEFAULT '',
+    sources TEXT NOT NULL DEFAULT '',
+    found INTEGER NOT NULL DEFAULT 0,
+    new_count INTEGER NOT NULL DEFAULT 0,
+    errors_count INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_bot_runs_started ON bot_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS bot_findings (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    doi TEXT NOT NULL DEFAULT '',
+    published TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT 'otros',
+    territory TEXT NOT NULL DEFAULT 'Global',
+    evidence_type TEXT NOT NULL DEFAULT 'estudio',
+    relevance INTEGER NOT NULL DEFAULT 0,
+    key_finding TEXT NOT NULL DEFAULT '',
+    caveat TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'nuevo' CHECK (status IN ('nuevo', 'guardado', 'descartado')),
+    fingerprint TEXT NOT NULL UNIQUE,
+    raw_json TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_findings_created ON bot_findings(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_findings_status ON bot_findings(status);
+CREATE INDEX IF NOT EXISTS idx_bot_findings_fingerprint ON bot_findings(fingerprint);
 """
 
 

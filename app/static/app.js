@@ -11,12 +11,19 @@ const state = {
   page: "resumen",
   docs: [],
   docQuery: "",
+  radarStatus: null,
+  radarFindings: [],
+  radarFilter: "",
+  radarQuery: "",
+  radarTimer: null,
+  radarPollInFlight: false,
 };
 const PAGES = {
   resumen: { title: "Resumen", icon: "◧" },
   datos: { title: "Datos", icon: "▤" },
   documentos: { title: "Documentos", icon: "▣" },
   modelo: { title: "Modelo", icon: "◈" },
+  radar: { title: "Radar", icon: "◉" },
   usuarios: { title: "Usuarios", icon: "◎", admin: true },
   auditoria: { title: "Auditoría", icon: "≡", admin: true },
 };
@@ -63,6 +70,23 @@ function toast(message, kind = "") {
 }
 function roleLabel(role) {
   return { admin: "Administrador", analista: "Analista", lector: "Lector" }[role] || role || "—";
+}
+function findingStatusLabel(status) {
+  return { nuevo: "Nuevo", guardado: "Guardado", descartado: "Descartado" }[status] || status || "—";
+}
+function runStatusLabel(status) {
+  return { running: "En curso", ok: "Completado", error: "Error" }[status] || status || "—";
+}
+function sourceLabel(source) {
+  return { pubmed: "PubMed", news: "Google News" }[source] || source || "Fuente";
+}
+function safeHref(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return /^https?:$/.test(url.protocol) ? url.href : "";
+  } catch (_) {
+    return "";
+  }
 }
 function indLabel(key) {
   const item = state.meta?.indicators?.find((x) => x.key === key);
@@ -143,6 +167,7 @@ function renderNav() {
 }
 
 async function navigate(page) {
+  stopRadarPolling();
   if (!PAGES[page] || (PAGES[page].admin && state.user.role !== "admin")) page = "resumen";
   state.page = page;
   $("#pageTitle").textContent = PAGES[page].title;
@@ -154,6 +179,7 @@ async function navigate(page) {
     if (page === "datos") await renderDatos();
     if (page === "documentos") await renderDocumentos();
     if (page === "modelo") await renderModelo();
+    if (page === "radar") await renderRadar();
     if (page === "usuarios") await renderUsuarios();
     if (page === "auditoria") await renderAuditoria();
   } catch (error) {
@@ -520,6 +546,236 @@ async function renderModelo() {
       </div></div>
       <div class="card"><div class="card-head"><h3>JSON completo</h3><span class="badge">solo lectura</span></div><div class="card-body"><pre class="model-json">${esc(JSON.stringify(s, null, 2))}</pre></div></div>
     </div>`;
+}
+
+/* -------------------------------------------------------------------- radar */
+function stopRadarPolling() {
+  if (state.radarTimer) {
+    clearTimeout(state.radarTimer);
+    state.radarTimer = null;
+  }
+  state.radarPollInFlight = false;
+}
+
+function scheduleRadarPolling(delay = 4000) {
+  if (state.page !== "radar" || state.radarTimer) return;
+  state.radarTimer = setTimeout(async () => {
+    state.radarTimer = null;
+    if (state.page !== "radar") return;
+    if (state.radarPollInFlight) {
+      scheduleRadarPolling(delay);
+      return;
+    }
+    state.radarPollInFlight = true;
+    try {
+      await loadRadar({ silent: true });
+    } finally {
+      state.radarPollInFlight = false;
+    }
+  }, delay);
+}
+
+async function renderRadar() {
+  const canManage = state.user.role !== "lector";
+  $("#page").innerHTML = `
+    <div class="page-head">
+      <div><h2>Radar de evidencia</h2>
+      <p>Búsqueda autónoma de estudios y noticias sobre salud territorial. El bot consulta fuentes públicas con temas predefinidos y guarda los hallazgos para revisión humana.</p></div>
+      <div class="actions">${canManage ? `<button class="btn primary" id="radarRun" type="button">Ejecutar ahora</button>` : ""}</div>
+    </div>
+    <div id="radarStatus"><div class="card"><div class="card-body"><div class="empty">Cargando estado del bot…</div></div></div></div>
+    <div class="banner radar-banner"><div class="b-ico">i</div><div><b>Revisión humana obligatoria.</b>Los hallazgos son resúmenes automáticos para revisión. No modifican el modelo, el índice ni los datos del dashboard.</div></div>
+    <section class="card">
+      <div class="card-head">
+        <div><h3>Hallazgos</h3><div class="sub" id="radarCount">—</div></div>
+        <input class="search" id="radarSearch" placeholder="Buscar por título, tema o hallazgo…" value="${esc(state.radarQuery)}">
+      </div>
+      <div class="radar-filterbar">
+        <div class="radar-seg" id="radarFilters" role="group" aria-label="Filtrar hallazgos">
+          <button type="button" data-radar-filter="" class="active">Todos <span id="radarTabAll">0</span></button>
+          <button type="button" data-radar-filter="nuevo">Nuevos <span id="radarTabNuevo">0</span></button>
+          <button type="button" data-radar-filter="guardado">Guardados <span id="radarTabGuardado">0</span></button>
+          <button type="button" data-radar-filter="descartado">Descartados <span id="radarTabDescartado">0</span></button>
+        </div>
+      </div>
+      <div class="card-body"><div id="radarList" class="radar-list"><div class="empty">Cargando hallazgos…</div></div></div>
+    </section>`;
+
+  $$("[data-radar-filter]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.radarFilter === state.radarFilter);
+    button.onclick = () => {
+      state.radarFilter = button.dataset.radarFilter;
+      $$("[data-radar-filter]").forEach((b) => b.classList.toggle("active", b === button));
+      loadRadar();
+    };
+  });
+  $("#radarSearch").oninput = (event) => {
+    state.radarQuery = event.target.value;
+    clearTimeout(window._radarSearchTimer);
+    window._radarSearchTimer = setTimeout(() => loadRadar(), 300);
+  };
+  const runButton = $("#radarRun");
+  if (runButton) runButton.onclick = runRadarNow;
+  await loadRadar();
+}
+
+async function loadRadar({ silent = false } = {}) {
+  if (state.page !== "radar") return;
+  try {
+    const status = await api("/bot/status");
+    state.radarStatus = status;
+    const params = new URLSearchParams();
+    if (state.radarFilter) params.set("status", state.radarFilter);
+    if (state.radarQuery.trim()) params.set("search", state.radarQuery.trim());
+    params.set("limit", "60");
+    const data = await api("/bot/findings?" + params.toString());
+    state.radarFindings = data.items;
+    if (state.page !== "radar") return;
+    renderRadarStatus(status, data.counts);
+    renderRadarFindings(data.items, data.count, data.counts);
+    scheduleRadarPolling(status.running ? 4000 : 20000);
+  } catch (error) {
+    if (state.page !== "radar") return;
+    stopRadarPolling();
+    if (!silent) {
+      $("#radarStatus").innerHTML = `<div class="banner warn"><div class="b-ico">!</div><div><b>No se pudo consultar el radar.</b>${esc(error.message)}</div></div>`;
+      $("#radarList").innerHTML = `<div class="empty">${esc(error.message)}</div>`;
+    } else {
+      toast(error.message, "bad");
+    }
+  }
+}
+
+function renderRadarStatus(status, counts) {
+  const last = status.last_run;
+  const running = Boolean(status.running);
+  const enabled = Boolean(status.enabled);
+  const stateBadge = running
+    ? `<span class="badge info">Buscando…</span>`
+    : enabled
+      ? `<span class="badge ok">Activo</span>`
+      : `<span class="badge warn">Desactivado</span>`;
+  const lastText = last
+    ? `${fmtDate(last.started_at, true)} · ${runStatusLabel(last.status)}`
+    : "Sin ejecuciones todavía";
+  const lastDetail = last
+    ? `${fmtNum(last.found)} encontrados · ${fmtNum(last.new_count)} nuevos · ${fmtNum(last.errors_count)} errores`
+    : "La primera búsqueda se lanzará automáticamente.";
+  const nextText = status.next_run ? fmtDate(status.next_run, true) : "Sin programación automática";
+  const message = last && last.message ? `<p class="note mt">${esc(last.message)}</p>` : "";
+  const disabledNote = enabled
+    ? ""
+    : `<p class="note mt">El bot está desactivado por configuración. Los hallazgos existentes siguen disponibles para revisión.</p>`;
+  $("#radarStatus").innerHTML = `
+    <section class="card radar-status">
+      <div class="card-head">
+        <div><h3>Búsqueda autónoma de evidencia</h3>
+          <div class="sub">El bot busca cada ${status.interval_hours} h sin instrucciones. También puedes ejecutarlo manualmente.</div></div>
+        ${stateBadge}
+      </div>
+      <div class="card-body">
+        <div class="radar-stat-grid">
+          <div><small>Modelo de resumen</small><b>${esc(status.model)}</b></div>
+          <div><small>Último run</small><b>${esc(lastText)}</b><span>${esc(lastDetail)}</span></div>
+          <div><small>Próximo run</small><b>${esc(nextText)}</b></div>
+          <div><small>Hallazgos</small><b>${fmtNum(counts.nuevo)} nuevos · ${fmtNum(counts.guardado)} guardados</b><span>${fmtNum(counts.descartado)} descartados</span></div>
+        </div>
+        ${message}
+        ${disabledNote}
+      </div>
+    </section>`;
+  const button = $("#radarRun");
+  if (button) {
+    button.disabled = running || !enabled;
+    button.textContent = running ? "Buscando…" : enabled ? "Ejecutar ahora" : "Bot desactivado";
+    button.title = enabled ? "" : "Activa OBS_BOT_ENABLED para ejecutar el bot.";
+  }
+  $("#radarTabAll").textContent = fmtNum(counts.nuevo + counts.guardado + counts.descartado);
+  $("#radarTabNuevo").textContent = fmtNum(counts.nuevo);
+  $("#radarTabGuardado").textContent = fmtNum(counts.guardado);
+  $("#radarTabDescartado").textContent = fmtNum(counts.descartado);
+}
+
+function radarFindingCard(finding) {
+  const canManage = state.user.role !== "lector";
+  const relevance = Math.max(0, Math.min(100, Number(finding.relevance) || 0));
+  const relevanceClass = relevance >= 70 ? "high" : relevance >= 40 ? "mid" : "low";
+  const href = safeHref(finding.url);
+  const title = href
+    ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(finding.title)}</a>`
+    : esc(finding.title);
+  const tags = [finding.topic, finding.territory, finding.evidence_type]
+    .filter(Boolean)
+    .map((tag) => `<span class="radar-tag">${esc(tag)}</span>`)
+    .join("");
+  const actions = canManage
+    ? `<div class="radar-actions">
+        ${finding.status !== "guardado" ? `<button class="btn small" type="button" data-radar-save="${esc(finding.id)}">Guardar</button>` : ""}
+        ${finding.status !== "descartado" ? `<button class="btn small danger" type="button" data-radar-dismiss="${esc(finding.id)}">Descartar</button>` : ""}
+      </div>`
+    : "";
+  return `<article class="radar-finding ${finding.status === "descartado" ? "is-dismissed" : ""}">
+    <div class="radar-finding-top">
+      <div class="radar-source">
+        <span class="badge info">${esc(sourceLabel(finding.source))}</span>
+        <span class="radar-date">${esc(finding.published || fmtDate(finding.created_at))}</span>
+      </div>
+      <div class="radar-relevance ${relevanceClass}" title="Relevancia estimada para salud territorial">
+        <b>${relevance}</b><small>/100</small>
+      </div>
+    </div>
+    <h4 class="radar-title">${title}</h4>
+    <p class="radar-summary">${esc(finding.summary)}</p>
+    ${finding.key_finding ? `<p class="radar-key"><b>Hallazgo clave:</b> ${esc(finding.key_finding)}</p>` : ""}
+    ${finding.caveat ? `<p class="radar-caveat"><b>Caveat:</b> ${esc(finding.caveat)}</p>` : ""}
+    <div class="radar-meta">
+      ${tags}
+      <span class="radar-auto">Resumen automático · revisar</span>
+      <span class="badge ${finding.status === "guardado" ? "ok" : finding.status === "descartado" ? "bad" : "warn"}">${esc(findingStatusLabel(finding.status))}</span>
+    </div>
+    ${actions}
+  </article>`;
+}
+
+function renderRadarFindings(items, total, counts) {
+  $("#radarCount").textContent = `${fmtNum(total)} hallazgo(s)${state.radarFilter ? " con este filtro" : ""} · ${fmtNum(counts.nuevo)} nuevos por revisar`;
+  if (!items.length) {
+    $("#radarList").innerHTML = `<div class="empty"><b>No hay hallazgos que mostrar.</b>${state.radarQuery ? "Prueba con otra búsqueda." : "Ejecuta el bot o espera la próxima búsqueda automática."}</div>`;
+    return;
+  }
+  $("#radarList").innerHTML = items.map(radarFindingCard).join("");
+  $$("[data-radar-save]", $("#radarList")).forEach((button) => {
+    button.onclick = () => setRadarFindingStatus(button.dataset.radarSave, "guardado");
+  });
+  $$("[data-radar-dismiss]", $("#radarList")).forEach((button) => {
+    button.onclick = () => setRadarFindingStatus(button.dataset.radarDismiss, "descartado");
+  });
+}
+
+async function setRadarFindingStatus(id, status) {
+  try {
+    await api(`/bot/findings/${id}`, { method: "PATCH", body: { status } });
+    toast(status === "guardado" ? "Hallazgo guardado." : "Hallazgo descartado.", "ok");
+    await loadRadar({ silent: true });
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function runRadarNow() {
+  const button = $("#radarRun");
+  if (!button) return;
+  button.disabled = true;
+  button.textContent = "Iniciando…";
+  try {
+    await api("/bot/run", { method: "POST" });
+    toast("Búsqueda iniciada. Puede tardar uno o dos minutos.", "ok");
+    await loadRadar();
+  } catch (error) {
+    toast(error.message, "bad");
+    button.disabled = false;
+    button.textContent = "Ejecutar ahora";
+  }
 }
 
 /* ------------------------------------------------------------------ usuarios */

@@ -21,3 +21,14 @@ services:
         value: https://nicolariveracorrea.github.io/observatorio-salud-pwa/
       - key: OBS_ALLOWED_ORIGINS
         value: https://nicolariveracorrea.github.io,https://observatorio-salud.onrender.com
+      # Radar de evidencia. La clave se define en el panel de Render.
+      - key: OBS_NVIDIA_API_KEY
+        sync: false
+      - key: OBS_NVIDIA_MODEL
+        value: minimaxai/minimax-m3.1-flash
+      - key: OBS_BOT_ENABLED
+        value: "1"
+      - key: OBS_BOT_INTERVAL_HOURS
+        value: "12"
+      - key: OBS_BOT_MAX_ITEMS
+        value: "8"

@@ -25,6 +25,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .bot import (
+    FINDING_STATUSES,
+    BotBusyError,
+    BotDisabledError,
+    BotManager,
+    counts as bot_counts,
+    finding_row,
+    latest_run,
+    mark_stale_runs,
+)
 from .config import Settings
 from .db import db, init_db, now_iso, seed_admin
 from .ingest import DEPARTMENTS, DEPT_BY_CODE, INDICATORS, parse_upload, resolve_department
@@ -69,6 +79,10 @@ class UserPatchIn(BaseModel):
     role: str | None = None
     active: bool | None = None
     password: str | None = None
+
+
+class BotFindingPatchIn(BaseModel):
+    status: str
 
 
 def _now() -> str:
@@ -234,14 +248,21 @@ def _dataset_year(records: list[dict[str, Any]], requested: int | None) -> int |
 
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or Settings.from_env()
+    bot_manager = BotManager(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         settings.ensure_dirs()
         init_db(settings)
         seed_admin(settings)
+        mark_stale_runs(settings)
         app.state.settings = settings
-        yield
+        app.state.bot = bot_manager
+        bot_manager.start_autorun()
+        try:
+            yield
+        finally:
+            await bot_manager.shutdown()
 
     app = FastAPI(
         title=settings.app_name,
@@ -252,6 +273,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         redoc_url="/api/redoc" if settings.env != "production" else None,
     )
     app.state.settings = settings
+    app.state.bot = bot_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -821,6 +843,113 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     def model_status(request: Request, authorization: str | None = Header(None)):
         _current_user(request, authorization)
         return _model_payload(settings)
+
+    # ------------------------------------------------------------------- bot
+    @app.get("/api/bot/status")
+    def bot_status(request: Request, authorization: str | None = Header(None)):
+        _current_user(request, authorization)
+        manager: BotManager = request.app.state.bot
+        return {
+            "enabled": bool(settings.bot_enabled),
+            "model": settings.nvidia_model,
+            "interval_hours": settings.bot_interval_hours,
+            "autorun": settings.bot_autorun,
+            "max_items": settings.bot_max_items,
+            "running": manager.running,
+            "last_run": latest_run(settings),
+            "next_run": manager.next_run_at(),
+            "counts": bot_counts(settings),
+        }
+
+    @app.post("/api/bot/run", status_code=202)
+    async def bot_run(request: Request, authorization: str | None = Header(None)):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        manager: BotManager = request.app.state.bot
+        try:
+            run_id = manager.start("manual", user["id"], _client_ip(request))
+        except BotBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except BotDisabledError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"run_id": run_id, "status": "running"}
+
+    @app.get("/api/bot/findings")
+    def bot_findings(
+        request: Request,
+        authorization: str | None = Header(None),
+        status: str = Query("", max_length=20),
+        search: str = Query("", max_length=120),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        if status and status not in FINDING_STATUSES:
+            raise HTTPException(status_code=422, detail="Estado de hallazgo no válido.")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append(
+                """(title LIKE ? OR summary LIKE ? OR key_finding LIKE ? OR topic LIKE ?
+                    OR territory LIKE ? OR evidence_type LIKE ? OR source LIKE ?)"""
+            )
+            params.extend([like] * 7)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        with db(settings) as conn:
+            total = conn.execute(
+                f"SELECT COUNT(*) AS n FROM bot_findings {where}", params
+            ).fetchone()["n"]
+            rows = conn.execute(
+                f"""SELECT * FROM bot_findings {where}
+                    ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "items": [finding_row(row) for row in rows],
+            "count": total,
+            "counts": bot_counts(settings),
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.patch("/api/bot/findings/{finding_id}")
+    def update_bot_finding(
+        finding_id: str,
+        payload: BotFindingPatchIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        if payload.status not in FINDING_STATUSES:
+            raise HTTPException(status_code=422, detail="Estado de hallazgo no válido.")
+        with db(settings) as conn:
+            row = conn.execute(
+                "SELECT * FROM bot_findings WHERE id = ?", (finding_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Hallazgo no encontrado.")
+            conn.execute(
+                "UPDATE bot_findings SET status = ?, updated_at = ? WHERE id = ?",
+                (payload.status, now_iso(), finding_id),
+            )
+            _audit(
+                conn,
+                user["id"],
+                "bot.finding.update",
+                "bot_finding",
+                finding_id,
+                payload.status,
+                _client_ip(request),
+            )
+            updated = conn.execute(
+                "SELECT * FROM bot_findings WHERE id = ?", (finding_id,)
+            ).fetchone()
+        return finding_row(updated)
 
     # ------------------------------------------------------------------ users
     @app.get("/api/users")

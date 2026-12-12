@@ -1,8 +1,8 @@
 # Backend del Observatorio de Salud Territorial
 
-API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
+API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
 
-> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El backend valida, guarda y audita; la publicación y cualquier reentrenamiento son actos deliberados y separados.
+> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El bot de evidencia tampoco entrena, indexa ni modifica datos: solo busca, resume y guarda hallazgos para que una persona los revise. El backend valida, guarda y audita; la publicación y cualquier reentrenamiento son actos deliberados y separados.
 
 ## Qué incluye
 
@@ -12,6 +12,7 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`.
+- Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA y revisión humana.
 - Auditoría de accesos y cambios.
 - Tests de API con `pytest` y `TestClient`.
 
@@ -19,9 +20,10 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 
 - No reentrena modelos.
 - No incorpora automáticamente los datasets publicados al HTML del dashboard.
-- No usa los papers como variables del modelo.
+- No usa los papers como variables del modelo ni los indexa.
+- No sustituye una revisión sistemática ni valida la calidad metodológica de los hallazgos.
 - No tiene recuperación de contraseña por correo ni MFA.
-- En el plan gratuito de Render, SQLite y los archivos son efímeros.
+- En el plan gratuito de Render, SQLite y los archivos son efímeros y el servicio se duerme.
 
 Para que un dataset publicado llegue al dashboard hay que añadir una etapa de construcción o un endpoint de exportación y volver a generar el HTML. Ese paso no se automatiza aquí para no presentar datos sin revisión como si fueran parte de la base validada.
 
@@ -34,6 +36,7 @@ Para que un dataset publicado llegue al dashboard hay que añadir una etapa de c
 │   ├── db.py           Esquema SQLite, sesiones y auditoría
 │   ├── security.py     Hash de contraseñas y tokens
 │   ├── ingest.py       Validación de CSV/XLSX
+│   ├── bot.py          Radar de evidencia (PubMed, noticias y resumen IA)
 │   ├── storage.py      Guardado seguro de archivos
 │   ├── main.py         API FastAPI
 │   └── static/         Panel administrativo (HTML/CSS/JS)
@@ -56,30 +59,23 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-export OBS_ADMIN_EMAIL=admin@observatorio.local
-export OBS_ADMIN_PASSWORD='una-clave-de-al-menos-8-caracteres'
+cp .env.example .env
+# Edita .env: contraseña del admin y, si usarás el radar, OBS_NVIDIA_API_KEY.
 ./run.sh
 ```
 
 Abre `http://127.0.0.1:8010`.
 
+`config.py` carga `.env` automáticamente al importar si `python-dotenv` está instalado. También puedes exportar las variables en la shell; el entorno tiene prioridad sobre el archivo. No subas `.env` al repositorio.
+
 Si no defines `OBS_ADMIN_PASSWORD`, el backend genera una contraseña inicial y la escribe en `data/admin_inicial.txt` con permisos restringidos. Bórrala después del primer acceso.
-
-`.env.example` es una referencia: la aplicación no carga `.env` automáticamente. Puedes exportar las variables o usar:
-
-```bash
-set -a
-source .env
-set +a
-./run.sh
-```
 
 ## Roles
 
 | Rol | Puede |
 |---|---|
-| `lector` | Ver resumen, datasets, documentos, modelo y su propia cuenta. |
-| `analista` | Además, subir datasets y documentos. |
+| `lector` | Ver resumen, datasets, documentos, modelo, radar (solo lectura) y su propia cuenta. |
+| `analista` | Además, subir datasets y documentos, ejecutar el radar y guardar/descartar hallazgos. |
 | `admin` | Además, publicar/eliminar datasets, eliminar documentos, gestionar usuarios y ver auditoría. |
 
 El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usuarios** en el panel.
@@ -104,6 +100,10 @@ El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usu
 | GET | `/api/documents/{id}/download` | autenticado | Descarga el archivo. |
 | DELETE | `/api/documents/{id}` | admin | Elimina el documento. |
 | GET | `/api/model/status` | autenticado | Métricas reales del modelo; solo lectura. |
+| GET | `/api/bot/status` | autenticado | Estado, programación y conteos del radar. |
+| POST | `/api/bot/run` | analista | Lanza una búsqueda en segundo plano; `409` si ya hay una en curso. |
+| GET | `/api/bot/findings` | autenticado | Lista y filtra hallazgos (`status`, `search`, `limit`, `offset`). |
+| PATCH | `/api/bot/findings/{id}` | analista | Marca un hallazgo como `nuevo`, `guardado` o `descartado`. |
 | GET/POST | `/api/users` | admin | Lista o crea usuarios. |
 | PATCH/DELETE | `/api/users/{id}` | admin | Actualiza o desactiva usuarios. |
 | GET | `/api/audit` | admin | Últimos eventos de auditoría. |
@@ -148,6 +148,57 @@ Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. 
 
 El backend no reentrena ni inventa métricas. Para actualizar el modelo hay que ejecutar el pipeline reproducible `scripts/30_evaluacion_predictiva.py` con el panel completo y validación temporal, revisar los resultados y luego regenerar el dashboard.
 
+## Radar de evidencia
+
+El radar es un bot de búsqueda, no un chatbot: no recibe instrucciones del usuario y no modifica el modelo, el índice ni los datos del dashboard. Corre solo con temas predefinidos y también puede lanzarse desde **Radar → Ejecutar ahora** (analista o admin).
+
+### Fuentes y temas
+
+PubMed E-utilities, con hasta 4 resultados recientes por consulta:
+
+1. `(PM2.5 OR air pollution) AND (mortality OR cardiovascular) AND Peru`
+2. `(temperature OR climate) AND (mortality OR health) AND Peru`
+3. `(poverty OR socioeconomic OR water OR sanitation) AND (mortality OR health) AND Peru`
+4. `(machine learning OR surveillance) AND (public health) AND Peru`
+5. `(PM2.5 OR air pollution) AND mortality` (global)
+6. `(climate change) AND (health) AND Latin America`
+
+Google News RSS en español (`hl=es-419`, `gl=PE`), con hasta 3 resultados por consulta: `PM2.5 Perú salud`, `mortalidad Perú salud ambiental`, `vigilancia epidemiológica Perú` y `cambio climático salud Perú`.
+
+Cada resultado se deduplica por DOI, URL o título normalizado mediante una huella SHA-256. Se resumen como máximo `OBS_BOT_MAX_ITEMS` hallazgos nuevos por ejecución (8 por defecto) para no saturar la API.
+
+### Resumen automático
+
+Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estricto en español con `title_es`, `summary`, `topic`, `territory`, `evidence_type`, `relevance`, `key_finding` y `caveat` (`temperature=0.1`, `max_tokens=700`). Si el modelo primario falla se intenta el de respaldo y, si tampoco hay JSON válido, se guarda un resumen de respaldo con el título/abstract y la advertencia **“Resumen automático no verificado”**. La respuesta original se conserva en `raw_json`.
+
+### Autonomía y persistencia
+
+- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 5 minutos y ejecuta cuando pasaron las horas configuradas (12 por defecto).
+- La tarea se cancela al apagar el servicio. Las ejecuciones que quedan colgadas por un reinicio se marcan como error.
+- `bot_runs` guarda cada ejecución y `bot_findings` cada hallazgo con estado `nuevo`, `guardado` o `descartado`. Los hallazgos nunca se borran solos.
+- Las acciones `bot.run` y `bot.finding.update` quedan en auditoría.
+
+### Variables de entorno
+
+| Variable | Uso |
+|---|---|
+| `OBS_NVIDIA_API_KEY` | Clave de NVIDIA. Sin ella, el bot queda desactivado por defecto. No se muestra en la API, el HTML ni los logs. |
+| `OBS_NVIDIA_MODEL` | Modelo primario (por defecto `minimaxai/minimax-m3.1-flash`). |
+| `OBS_NVIDIA_FALLBACK_MODEL` | Modelo de respaldo (por defecto `mistralai/mistral-large-4-1t-a52b`). |
+| `OBS_BOT_ENABLED` | `1`/`0`. Por defecto se activa si hay clave; en tests queda apagado. |
+| `OBS_BOT_INTERVAL_HOURS` | Intervalo entre búsquedas automáticas (12 por defecto). |
+| `OBS_BOT_MAX_ITEMS` | Máximo de hallazgos nuevos resumidos por ejecución (8 por defecto). |
+| `OBS_BOT_AUTORUN` | `1`/`0`. Permite desactivar solo la ejecución automática y conservar el botón manual. |
+
+### Límites que hay que decir en voz alta
+
+- **No es una revisión sistemática.** No aplica criterios de elegibilidad, evaluación de riesgo de sesgo ni metaanálisis.
+- **Los resúmenes son automáticos y pueden equivocarse.** Requieren revisión humana antes de citarlos o usarlos en una decisión.
+- **El bot no entrena el modelo.** Los papers y noticias no son variables del modelo predictivo ni del índice del dashboard.
+- **La relevancia es una estimación del modelo**, no una validación científica.
+- **Render free duerme el servicio** por inactividad. Mientras está dormido el bot no corre; al despertar no hay ejecución 24/7 garantizada. Para una programación continua hace falta un plan con la instancia siempre activa.
+- PubMed y Google News pueden limitar, cambiar o bloquear consultas. El bot registra el error y continúa con las demás fuentes.
+
 ## Seguridad
 
 - Contraseñas PBKDF2-HMAC-SHA256, 600 000 iteraciones, sal individual.
@@ -169,7 +220,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado.
 
 ## Despliegue en Render
 
@@ -177,10 +228,10 @@ Los tests usan un directorio temporal, así que no tocan `data/`.
 
 1. Sube `14_Backend` a un repositorio propio, por ejemplo `observatorio-salud-api`.
 2. En Render: **New → Blueprint**, selecciona el repo y usa `render.yaml`.
-3. Define `OBS_ADMIN_PASSWORD` en el panel de Render (el Blueprint te la pedirá porque usa `sync: false`). No uses la contraseña de demostración local.
+3. Define `OBS_ADMIN_PASSWORD` y, si usarás el radar, `OBS_NVIDIA_API_KEY` en el panel de Render (el Blueprint las pedirá porque usan `sync: false`). No uses la contraseña de demostración local ni subas la clave al repositorio.
 4. La URL quedará como `https://observatorio-salud-api.onrender.com`.
 
-En el plan gratuito el servicio se duerme y **el disco es efímero**: al reiniciar se pierden datasets, documentos y usuarios. Es útil para mostrar el flujo, no para guardar información real.
+En el plan gratuito el servicio se duerme por inactividad y **el disco es efímero**: al reiniciar se pierden datasets, documentos, usuarios y hallazgos del radar. Además, **mientras el servicio duerme el bot no corre**; no hay ejecución 24/7. Es útil para mostrar el flujo, no para guardar información real ni para vigilancia continua.
 
 ### Opción con persistencia (recomendada para datos reales)
 
