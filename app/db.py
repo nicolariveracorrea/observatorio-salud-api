@@ -150,6 +150,35 @@ CREATE TABLE IF NOT EXISTS bot_findings (
 CREATE INDEX IF NOT EXISTS idx_bot_findings_created ON bot_findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bot_findings_status ON bot_findings(status);
 CREATE INDEX IF NOT EXISTS idx_bot_findings_fingerprint ON bot_findings(fingerprint);
+
+CREATE TABLE IF NOT EXISTS model_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'error')),
+    version TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    n_train INTEGER,
+    n_test INTEGER,
+    depts_train INTEGER,
+    depts_test INTEGER,
+    auc_persistence REAL,
+    auc_environmental REAL,
+    f1_persistence REAL,
+    f1_environmental REAL,
+    r2_persistence REAL,
+    r2_environmental REAL,
+    mae_persistence REAL,
+    mae_environmental REAL,
+    panel_sha256 TEXT NOT NULL DEFAULT '',
+    summary_json TEXT NOT NULL DEFAULT '',
+    artifact_path TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_model_runs_started ON model_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_model_runs_status ON model_runs(status);
 """
 
 

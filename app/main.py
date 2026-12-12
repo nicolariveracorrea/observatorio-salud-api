@@ -1,8 +1,9 @@
 """API del Observatorio de Salud Territorial.
 
-FastAPI + SQLite, sin ORM y sin reentrenamiento automático. Los datos y los
-documentos se centralizan aquí; el dashboard público sigue siendo estático y
-solo cambia cuando se ejecuta su generador de forma deliberada.
+FastAPI + SQLite, sin ORM. Los datos y los documentos se centralizan aquí. El
+reentrenamiento automático usa el panel estructurado y produce versiones
+candidatas; no reemplaza el modelo activo. El dashboard público sigue siendo
+estático y solo cambia cuando se ejecuta su generador de forma deliberada.
 """
 
 from __future__ import annotations
@@ -50,6 +51,15 @@ from .security import (
     verify_password,
 )
 from .storage import clean_filename, delete_stored, path_for, save_bytes
+from .training import (
+    TrainingBusyError,
+    TrainingManager,
+    TrainingUnavailableError,
+    latest_model_run,
+    list_model_runs,
+    mark_stale_model_runs,
+    training_available,
+)
 
 log = logging.getLogger("observatorio.api")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -251,6 +261,7 @@ def _dataset_year(records: list[dict[str, Any]], requested: int | None) -> int |
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or Settings.from_env()
     bot_manager = BotManager(settings)
+    training_manager = TrainingManager(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -258,17 +269,21 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         init_db(settings)
         seed_admin(settings)
         mark_stale_runs(settings)
+        mark_stale_model_runs(settings)
         try:
             backfill_finding_documents(settings)
         except Exception:  # noqa: BLE001 - el volcado no debe impedir el arranque
             log.exception("No se pudieron volcar los hallazgos del bot a Documentos")
         app.state.settings = settings
         app.state.bot = bot_manager
+        app.state.training = training_manager
         bot_manager.start_autorun()
+        training_manager.start_autorun()
         try:
             yield
         finally:
             await bot_manager.shutdown()
+            await training_manager.shutdown()
 
     app = FastAPI(
         title=settings.app_name,
@@ -280,6 +295,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.bot = bot_manager
+    app.state.training = training_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -848,7 +864,50 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.get("/api/model/status")
     def model_status(request: Request, authorization: str | None = Header(None)):
         _current_user(request, authorization)
-        return _model_payload(settings)
+        manager: TrainingManager = request.app.state.training
+        payload = _model_payload(settings)
+        payload["training"] = {
+            **training_available(),
+            "autotrain": bool(settings.model_autotrain),
+            "interval_hours": settings.model_interval_hours,
+            "running": manager.running,
+            "run_id": manager.run_id,
+            "next_run": manager.next_run_at(),
+            "latest": latest_model_run(settings),
+            "runs": list_model_runs(settings, limit=8),
+        }
+        return payload
+
+    @app.get("/api/model/runs")
+    def model_runs(
+        request: Request,
+        authorization: str | None = Header(None),
+        limit: int = Query(20, ge=1, le=50),
+    ):
+        _current_user(request, authorization)
+        return {"items": list_model_runs(settings, limit=limit)}
+
+    @app.post("/api/model/train", status_code=202)
+    async def train_model(request: Request, authorization: str | None = Header(None)):
+        user = _current_user(request, authorization)
+        _require_role(user, "admin")
+        manager: TrainingManager = request.app.state.training
+        try:
+            run_id = manager.start("manual", user["id"])
+        except TrainingBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except TrainingUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        with db(settings) as conn:
+            _audit(
+                conn, user["id"], "model.train", "modelo", run_id,
+                "Reentrenamiento manual solicitado", _client_ip(request),
+            )
+        return {
+            "run_id": run_id,
+            "status": "running",
+            "message": "Reentrenamiento iniciado. Es un candidato para revisión.",
+        }
 
     # ------------------------------------------------------------------- bot
     @app.get("/api/bot/status")

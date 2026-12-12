@@ -17,6 +17,7 @@ const state = {
   radarQuery: "",
   radarTimer: null,
   radarPollInFlight: false,
+  modelTimer: null,
 };
 const PAGES = {
   resumen: { title: "Resumen", icon: "◧" },
@@ -36,6 +37,10 @@ function esc(value) {
 function fmtNum(n) {
   if (n == null || Number.isNaN(Number(n))) return "—";
   return new Intl.NumberFormat("es-PE").format(Number(n));
+}
+function fmtDec(n, digits = 3) {
+  if (n == null || Number.isNaN(Number(n))) return "—";
+  return Number(n).toFixed(digits).replace(".", ",");
 }
 function fmtDate(value, withTime = false) {
   if (!value) return "—";
@@ -168,6 +173,7 @@ function renderNav() {
 
 async function navigate(page) {
   stopRadarPolling();
+  stopModelPolling();
   if (!PAGES[page] || (PAGES[page].admin && state.user.role !== "admin")) page = "resumen";
   state.page = page;
   $("#pageTitle").textContent = PAGES[page].title;
@@ -272,7 +278,7 @@ async function renderResumen() {
             <div><span>Último documento</span><b>${state.stats.last_document ? esc(state.stats.last_document.title) : "Sin documentos"}</b></div>
             <div><span>Errores de validación acumulados</span><b>${fmtNum(c.errors)}</b></div>
           </div>
-          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni reentrenan el modelo automáticamente.</p>
+          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni disparan un reentrenamiento; el modelo se reentrena con el panel versionado según su programación.</p>
         </div>
       </div>
       <div class="card">
@@ -280,7 +286,7 @@ async function renderResumen() {
         <div class="card-body">
           <p class="note">${model.available ? "Resumen de evaluación cargado en el servidor. Consulta las métricas y la versión en la sección Modelo." : esc(model.message || "Aún no hay resumen del modelo.")}</p>
           <a class="btn ghost mt" href="#modelo">Abrir ficha del modelo</a>
-          <div class="note mt"><b>Recordatorio:</b> el modelo no se reentrena con cada carga. Hace falta un proceso validado con el panel completo.</div>
+          <div class="note mt"><b>Recordatorio:</b> el modelo no se reentrena con cada carga. La corrida programada usa el panel completo y deja un candidato para revisión.</div>
         </div>
       </div>
     </section>`;
@@ -522,18 +528,132 @@ async function deleteDoc(id) {
 }
 
 /* ------------------------------------------------------------------- modelo */
+function stopModelPolling() {
+  if (state.modelTimer) {
+    clearTimeout(state.modelTimer);
+    state.modelTimer = null;
+  }
+}
+
+function scheduleModelPolling(delay = 3500) {
+  if (state.page !== "modelo" || state.modelTimer) return;
+  state.modelTimer = setTimeout(async () => {
+    state.modelTimer = null;
+    if (state.page !== "modelo") return;
+    try {
+      const data = await api("/model/status");
+      if (data.training?.running) scheduleModelPolling();
+      await renderModelo();
+    } catch (_) {
+      scheduleModelPolling(8000);
+    }
+  }, delay);
+}
+
+function trainingBadge(training, latest) {
+  if (training.running || latest?.status === "running") return ["Entrenando…", "warn"];
+  if (latest?.status === "ok") return ["Candidato listo", "ok"];
+  if (latest?.status === "error") return ["Error", "bad"];
+  return ["Sin corridas", "warn"];
+}
+
+function trainingPanel(training) {
+  const t = training || {};
+  const latest = t.latest || null;
+  const summary = latest?.summary || null;
+  const persistence = summary?.persistence || {};
+  const best = summary?.best_environmental || {};
+  const running = !!t.running || latest?.status === "running";
+  const [label, kind] = trainingBadge(t, latest);
+  const canRun = state.user?.role === "admin";
+  const available = t.available !== false;
+  const disabled = !available || running || !canRun;
+  const buttonText = running ? "Entrenando…" : "Entrenar ahora";
+  const latestDate = latest ? fmtDate(latest.started_at, true) : "—";
+  const nextDate = t.autotrain && t.next_run ? fmtDate(t.next_run, true) : "—";
+  const cohort = latest ? `${fmtNum(latest.n_train)} / ${fmtNum(latest.n_test)}` : "—";
+  const aucP = latest?.auc_persistence ?? persistence.auc;
+  const aucE = latest?.auc_environmental ?? best.auc;
+  const r2P = latest?.r2_persistence ?? persistence.r2;
+  const r2E = latest?.r2_environmental ?? best.r2;
+  const message = latest?.message || "";
+
+  const warning = !available
+    ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>Pipeline no disponible.</b>${esc(t.message || "Faltan dependencias de entrenamiento en el servidor.")}</div></div>`
+    : latest?.status === "error"
+      ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>La última corrida falló.</b>${esc(message || "Revisa los registros del servidor.")}</div></div>`
+      : "";
+
+  return `<div class="card mt">
+    <div class="card-head"><div><h3>Reentrenamiento automático</h3><div class="sub">Panel estructurado con validación temporal · no usa papers ni documentos</div></div><span class="badge ${kind}">${label}</span></div>
+    <div class="card-body">
+      ${warning}
+      <div class="model-list">
+        <div><span>Programación</span><b>${t.autotrain ? `Cada ${fmtNum(t.interval_hours)} h` : "Manual"}</b></div>
+        <div><span>Próxima corrida</span><b>${esc(nextDate)}</b></div>
+        <div><span>Última corrida</span><b>${esc(latestDate)}</b></div>
+        <div><span>Origen</span><b>${latest ? (latest.trigger === "auto" ? "Automática" : "Manual") : "—"}</b></div>
+        <div><span>Entrenamiento / prueba</span><b>${cohort}</b></div>
+        <div><span>AUC persistencia</span><b>${fmtDec(aucP)}</b></div>
+        <div><span>Mejor AUC ambiental</span><b>${fmtDec(aucE)}</b></div>
+        <div><span>R² persistencia</span><b>${fmtDec(r2P)}</b></div>
+        <div><span>Mejor R² ambiental</span><b>${fmtDec(r2E)}</b></div>
+        <div><span>Versión candidata</span><b>${esc(latest?.version || "—")}</b></div>
+      </div>
+      <div class="actions mt">
+        ${canRun ? `<button class="btn primary" id="trainModel" type="button" ${disabled ? "disabled" : ""}>${buttonText}</button>` : ""}
+        <span class="note">${running ? "La corrida puede tardar unos minutos. Esta página se actualiza sola." : "Entrena con el panel mensual versionado y guarda una versión candidata."}</span>
+      </div>
+      <p class="note mt"><b>Importante:</b> el bot y los papers alimentan la biblioteca de evidencia, no el modelo. Esta corrida no cambia el dashboard, el índice ni el modelo activo: un responsable debe revisar las métricas y aprobar el candidato.</p>
+    </div>
+  </div>`;
+}
+
+function trainingHistory(training) {
+  const runs = (training || {}).runs || [];
+  if (!runs.length) return "";
+  const rows = runs.slice(0, 6).map((run) => `<tr>
+    <td>${esc(fmtDate(run.started_at, true))}</td>
+    <td>${run.trigger === "auto" ? "Automática" : "Manual"}</td>
+    <td><span class="badge ${run.status === "ok" ? "ok" : run.status === "error" ? "bad" : "warn"}">${esc(runStatusLabel(run.status))}</span></td>
+    <td>${fmtDec(run.auc_persistence)}</td>
+    <td>${fmtDec(run.r2_environmental)}</td>
+    <td>${esc(run.version || "—")}</td>
+  </tr>`).join("");
+  return `<div class="card mt"><div class="card-head"><h3>Historial de corridas</h3><span class="badge">${runs.length === 1 ? "1 reciente" : `${runs.length} recientes`}</span></div>
+    <div class="card-body table-wrap"><table class="training-table"><thead><tr><th>Inicio</th><th>Origen</th><th>Estado</th><th>AUC persistencia</th><th>R² ambiental</th><th>Versión</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
+
+async function startModelTraining() {
+  const button = $("#trainModel");
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  button.textContent = "Entrenando…";
+  try {
+    const result = await api("/model/train", { method: "POST" });
+    toast(result.message || "Reentrenamiento iniciado.", "ok");
+    await renderModelo();
+    scheduleModelPolling();
+  } catch (error) {
+    toast(error.message, "bad");
+    button.disabled = false;
+    button.textContent = "Entrenar ahora";
+  }
+}
+
 async function renderModelo() {
   const data = await api("/model/status");
-  if (!data.available) {
-    $("#page").innerHTML = `<div class="page-head"><div><h2>Modelo</h2><p>Estado de la evaluación predictiva que sustenta el dashboard.</p></div></div>
-      <div class="banner warn"><div class="b-ico">!</div><div><b>Sin resumen disponible.</b>${esc(data.message || "El servidor no encuentra el archivo de evaluación.")}</div></div>
-      <div class="card"><div class="card-body"><p class="note">El backend no reentrena modelos. Para actualizar las métricas hay que ejecutar el pipeline de auditoría con el panel completo y validación temporal, y luego copiar el resumen al servidor.</p></div></div>`;
-    return;
-  }
+  const training = data.training || {};
   const s = data.summary || {};
-  $("#page").innerHTML = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Ficha de la evaluación cargada en el servidor. Es de solo lectura: el backend no reentrena ni cambia el modelo.</p></div><span class="badge ok">Disponible</span></div>
-    <div class="grid side">
-      <div class="card"><div class="card-head"><div><h3>Resumen de evaluación</h3><div class="sub">${esc(data.source || "")}</div></div></div><div class="card-body">
+  let html = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Evaluación activa y reentrenamiento automático con datos estructurados, no con papers.</p></div><span class="badge ${data.available ? "ok" : "warn"}">${data.available ? "Disponible" : "Pendiente"}</span></div>`;
+  if (!data.available) {
+    html += `<div class="banner warn"><div class="b-ico">!</div><div><b>Sin resumen del modelo activo.</b>${esc(data.message || "El servidor no encuentra el archivo de evaluación.")}</div></div>`;
+  }
+  html += trainingPanel(training);
+  html += trainingHistory(training);
+  if (data.available) {
+    html += `<div class="grid side mt">
+      <div class="card"><div class="card-head"><div><h3>Modelo activo (referencia)</h3><div class="sub">${esc(data.source || "")}</div></div></div><div class="card-body">
         <div class="model-list">
           <div><span>Versión</span><b>${esc(s.version || "—")}</b></div>
           <div><span>Evaluación</span><b>${esc(s.evaluation_id || "—")}</b></div>
@@ -544,8 +664,13 @@ async function renderModelo() {
         </div>
         <p class="note mt"><b>Lectura honesta:</b> la persistencia (usar el valor del mes anterior) es la referencia con mejor desempeño. Los modelos ambientales tienen AUC cercano al azar y R² negativo; no se usan como alerta temprana.</p>
       </div></div>
-      <div class="card"><div class="card-head"><h3>JSON completo</h3><span class="badge">solo lectura</span></div><div class="card-body"><pre class="model-json">${esc(JSON.stringify(s, null, 2))}</pre></div></div>
+      <div class="card"><div class="card-head"><h3>JSON del modelo activo</h3><span class="badge">solo lectura</span></div><div class="card-body"><pre class="model-json">${esc(JSON.stringify(s, null, 2))}</pre></div></div>
     </div>`;
+  }
+  $("#page").innerHTML = html;
+  const button = $("#trainModel");
+  if (button) button.addEventListener("click", startModelTraining);
+  if (training.running) scheduleModelPolling();
 }
 
 /* -------------------------------------------------------------------- radar */

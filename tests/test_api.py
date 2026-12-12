@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,8 @@ def client(tmp_path: Path):
         admin_email=ADMIN_EMAIL,
         admin_password=ADMIN_PASSWORD,
         admin_name="Admin de prueba",
+        model_fast=True,
+        model_autotrain=False,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:
@@ -226,3 +229,39 @@ def test_password_change_invalidates_session(client: TestClient):
     assert client.get("/api/auth/me", headers=headers).status_code == 401
     new_headers = login(client, ADMIN_EMAIL, "nuevaClave123")
     assert client.get("/api/auth/me", headers=new_headers).status_code == 200
+
+
+def test_model_training_creates_candidate(client: TestClient):
+    headers = admin_headers(client)
+    status = client.get("/api/model/status", headers=headers)
+    assert status.status_code == 200
+    training = status.json()["training"]
+    assert training["available"] is True
+    assert training["autotrain"] is False
+
+    started = client.post("/api/model/train", headers=headers)
+    assert started.status_code == 202, started.text
+    run_id = started.json()["run_id"]
+    assert run_id.startswith("mdl_")
+
+    latest = None
+    for _ in range(90):
+        time.sleep(0.5)
+        payload = client.get("/api/model/status", headers=headers).json()
+        latest = payload["training"].get("latest")
+        if latest and latest["status"] in ("ok", "error") and not payload["training"]["running"]:
+            break
+    assert latest is not None
+    assert latest["status"] == "ok", latest.get("message")
+    assert latest["auc_persistence"] == 0.915
+    assert latest["auc_environmental"] == 0.509
+    assert latest["r2_environmental"] < 0
+    assert latest["summary"]["persistence"]["auc"] == 0.915
+    assert latest["summary"]["best_environmental"]["classification_model"] == "Logística ambiental"
+
+    runs = client.get("/api/model/runs", headers=headers)
+    assert runs.status_code == 200
+    assert runs.json()["items"][0]["id"] == run_id
+
+    audit = client.get("/api/audit", headers=headers)
+    assert "model.train" in {item["action"] for item in audit.json()["items"]}

@@ -253,3 +253,10 @@ tbody tr:hover{background:#fbfcfe}
   .card-pad{padding:15px}
   .kpi b{font-size:23px}
 }
+
+@media(max-width:640px){
+  .training-table th:nth-child(5),.training-table td:nth-child(5),
+  .training-table th:nth-child(6),.training-table td:nth-child(6){display:none}
+  .training-table th,.training-table td{padding:8px 5px;font-size:10.5px}
+  .training-table td:first-child{white-space:normal}
+}

@@ -34,3 +34,10 @@ services:
         value: "8"
       - key: OBS_BOT_AUTORUN
         value: "1"
+      # Reentrenamiento automático con el panel estructurado versionado.
+      - key: OBS_MODEL_AUTOTRAIN
+        value: "1"
+      - key: OBS_MODEL_INTERVAL_HOURS
+        value: "24"
+      - key: OBS_MODEL_FAST
+        value: "0"

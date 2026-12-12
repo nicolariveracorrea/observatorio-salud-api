@@ -1,8 +1,8 @@
 # Backend del Observatorio de Salud Territorial
 
-API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
+API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **reentrenamiento automático con el panel estructurado versionado**, que genera versiones candidatas con validación temporal para revisión. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
 
-> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El bot de evidencia tampoco entrena, indexa ni modifica datos: solo busca, resume y guarda hallazgos para que una persona los revise. El backend valida, guarda y audita; la publicación y cualquier reentrenamiento son actos deliberados y separados.
+> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El reentrenamiento automático usa solo el panel numérico validado (mortalidad, ambiente, pobreza y agua), no papers ni noticias. Cada corrida es un **candidato**: no reemplaza el modelo activo ni el dashboard hasta que una persona revise las métricas y apruebe la promoción. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
 
 ## Qué incluye
 
@@ -11,21 +11,22 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Roles `admin`, `analista` y `lector`.
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
-- Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`.
+- Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`, con copia de respaldo versionada.
+- Reentrenamiento automático cada 24 h (configurable) y botón manual para administradores; versiones candidatas con AUC, F1, R², MAE y artefacto `.joblib`.
 - Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA, autoguardado de cada hallazgo en Documentos y revisión humana.
 - Auditoría de accesos y cambios.
 - Tests de API con `pytest` y `TestClient`.
 
 ## Lo que todavía no hace
 
-- No reentrena modelos.
+- No promueve automáticamente una versión candidata al dashboard ni al modelo activo.
 - No incorpora automáticamente los datasets publicados al HTML del dashboard.
 - No usa los papers como variables del modelo ni los indexa.
 - No sustituye una revisión sistemática ni valida la calidad metodológica de los hallazgos.
 - No tiene recuperación de contraseña por correo ni MFA.
-- En el plan gratuito de Render, SQLite y los archivos son efímeros y el servicio se duerme.
+- En el plan gratuito de Render, SQLite, los artefactos y los archivos son efímeros y el servicio se duerme.
 
-Para que un dataset publicado llegue al dashboard hay que añadir una etapa de construcción o un endpoint de exportación y volver a generar el HTML. Ese paso no se automatiza aquí para no presentar datos sin revisión como si fueran parte de la base validada.
+Para que una versión candidata llegue al dashboard hay que revisar sus métricas, aprobarla y regenerar el HTML con el panel correspondiente. Ese paso no se automatiza para no presentar un modelo no revisado como si fuera el activo.
 
 ## Estructura
 
@@ -37,6 +38,8 @@ Para que un dataset publicado llegue al dashboard hay que añadir una etapa de c
 │   ├── security.py     Hash de contraseñas y tokens
 │   ├── ingest.py       Validación de CSV/XLSX
 │   ├── bot.py          Radar de evidencia (PubMed, noticias y resumen IA)
+│   ├── training.py     Reentrenamiento con panel estructurado y versiones candidatas
+│   ├── training/data/  Panel versionado y resumen base del modelo
 │   ├── storage.py      Guardado seguro de archivos
 │   ├── main.py         API FastAPI
 │   └── static/         Panel administrativo (HTML/CSS/JS)
@@ -99,7 +102,9 @@ El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usu
 | POST | `/api/documents` | analista | Sube un documento. |
 | GET | `/api/documents/{id}/download` | autenticado | Descarga el archivo. |
 | DELETE | `/api/documents/{id}` | admin | Elimina el documento. |
-| GET | `/api/model/status` | autenticado | Métricas reales del modelo; solo lectura. |
+| GET | `/api/model/status` | autenticado | Métricas del modelo activo y estado del reentrenamiento. |
+| GET | `/api/model/runs` | autenticado | Historial de corridas candidatas. |
+| POST | `/api/model/train` | admin | Lanza un reentrenamiento en segundo plano; `409` si ya hay uno. |
 | GET | `/api/bot/status` | autenticado | Estado, programación y conteos del radar. |
 | POST | `/api/bot/run` | analista | Lanza una búsqueda en segundo plano; `409` si ya hay una en curso. |
 | GET | `/api/bot/findings` | autenticado | Lista y filtra hallazgos (`status`, `search`, `limit`, `offset`). |
@@ -137,16 +142,34 @@ Cada fila inválida se guarda como error del dataset y **no** se publica. La car
 
 Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. El tipo se valida por extensión y MIME. La descarga exige sesión. Los documentos son una biblioteca de evidencia: sirven para consulta y auditoría, no como entrada del modelo.
 
-## Modelo
+## Modelo y reentrenamiento automático
 
-`GET /api/model/status` lee `13_Auditoria_Predictiva/resultados/resumen.json` y devuelve las métricas reales:
+`GET /api/model/status` lee el resumen del modelo activo y devuelve, además, el estado del reentrenamiento. Las métricas reales de referencia son:
 
 - Persistencia: AUC 0,915; F1 0,942; R² 0,579.
 - Modelos ambientales: AUC 0,509–0,627 y R² negativos.
 - Cohorte: 1 175 train (2017–2020) y 600 test (2021–2022).
 - Cobertura: 1 775 de 2 200 unidades elegibles (80,7 %).
 
-El backend no reentrena ni inventa métricas. Para actualizar el modelo hay que ejecutar el pipeline reproducible `scripts/30_evaluacion_predictiva.py` con el panel completo y validación temporal, revisar los resultados y luego regenerar el dashboard.
+El panel **Modelo** permite lanzar un reentrenamiento manual (solo admin) y muestra las corridas automáticas. El pipeline:
+
+1. Usa `app/training/data/panel_modelo_ampliado.csv`, una copia versionada del panel estructurado, no los papers ni los documentos.
+2. Construye los mismos lags y variables del protocolo: mortalidad, PM2.5, precipitación, temperatura, pobreza, agua y estacionalidad.
+3. Entrena con 2017–2020 y evalúa con 2021–2022.
+4. Compara persistencia, modelos ambientales y modelos con persistencia; calcula AUC, F1, R² y MAE.
+5. Guarda una versión candidata, el resumen JSON y un artefacto `.joblib` en `data/models/`.
+6. No cambia el modelo activo, el índice ni el dashboard. La promoción es una revisión humana.
+
+Variables:
+
+| Variable | Uso |
+|---|---|
+| `OBS_MODEL_AUTOTRAIN` | `1`/`0`. Activa la corrida programada. |
+| `OBS_MODEL_INTERVAL_HOURS` | Horas entre corridas (24 por defecto). |
+| `OBS_MODEL_FAST` | `1` reduce árboles para pruebas locales; en producción usar `0`. |
+| `OBS_MODEL_SUMMARY` | Ruta opcional al resumen del modelo activo. |
+
+> El reentrenamiento automático **no es entrenamiento con papers**. Un PDF no es una fila del panel; para incorporar evidencia documental haría falta extracción, codificación y validación, que no forma parte de esta fase.
 
 ## Radar de evidencia
 
@@ -222,7 +245,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental 0,509, R² ambiental negativo y registro en auditoría. En total son **15 pruebas**.
 
 ## Despliegue en Render
 
@@ -233,7 +256,7 @@ Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bo
 3. Define `OBS_ADMIN_PASSWORD` y, si usarás el radar, `OBS_NVIDIA_API_KEY` en el panel de Render (el Blueprint las pedirá porque usan `sync: false`). No uses la contraseña de demostración local ni subas la clave al repositorio.
 4. La URL quedará como `https://observatorio-salud-api.onrender.com`.
 
-En el plan gratuito el servicio se duerme por inactividad y **el disco es efímero**: al reiniciar se pierden datasets, documentos, usuarios y hallazgos del radar. Además, **mientras el servicio duerme el bot no corre**; no hay ejecución 24/7. Es útil para mostrar el flujo, no para guardar información real ni para vigilancia continua.
+En el plan gratuito el servicio se duerme por inactividad y **el disco es efímero**: al reiniciar se pierden datasets, documentos, usuarios, hallazgos del radar y artefactos de las corridas de reentrenamiento. Además, **mientras el servicio duerme el bot no corre** y la corrida programada tampoco; no hay ejecución 24/7. Es útil para mostrar el flujo, no para guardar información real ni para vigilancia continua.
 
 ### Opción con persistencia (recomendada para datos reales)
 
@@ -255,6 +278,7 @@ Así SQLite y los documentos sobreviven a los despliegues. Programa respaldos de
 ## Siguiente fase
 
 1. Conectar la publicación de datasets con la generación del dashboard (exportación validada y revisión).
-2. Mover SQLite a PostgreSQL y los archivos a un almacenamiento de objetos si el equipo crece.
-3. Añadir recuperación de contraseña, MFA y política de retención de auditoría.
-4. Incorporar un pipeline de reentrenamiento con validación temporal y aprobación explícita; nunca automático a partir de papers.
+2. Añadir una promoción explícita de la versión candidata: comparar, aprobar y actualizar el resumen activo y el dashboard.
+3. Mover SQLite a PostgreSQL y los archivos a un almacenamiento de objetos si el equipo crece.
+4. Añadir recuperación de contraseña, MFA y política de retención de auditoría.
+5. Evaluar una capa de evidencia extraída de papers con revisión humana; nunca presentarla como coeficiente del modelo sin validación.

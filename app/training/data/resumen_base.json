@@ -1,0 +1,624 @@
+{
+  "version": "prospectivo-v1",
+  "evaluation_id": "temporal-2021-2022",
+  "question": "Con la información disponible hasta el mes t-1, ¿con qué desempeño se puede predecir la tasa de mortalidad por 10 000 habitantes del mes t en los 25 departamentos del Perú?",
+  "target": "Mortalidad_tasa_10000 (defunciones SINADEF / población × 10 000)",
+  "unit": "departamento-mes",
+  "horizon": "1 mes",
+  "t0": "fin del mes t-1",
+  "train_period": "2017-2020",
+  "test_period": "2021-01 a 2022-12",
+  "n_train": 1175,
+  "n_test": 600,
+  "depts_train": 25,
+  "depts_test": 25,
+  "event_threshold": 3.2245,
+  "event_definition": "mortalidad_t > 3.224500 (mediana de entrenamiento)",
+  "positive_class": "mortalidad alta (por encima de la mediana de entrenamiento)",
+  "threshold_rule": "cuantil de puntuaciones OOF de entrenamiento que iguala la prevalencia de entrenamiento",
+  "prevalence_train": 0.4996,
+  "prevalence_test": 0.825,
+  "events_test": 495,
+  "coverage": {
+    "base_filas": 3600,
+    "base_claves_unicas": 3600,
+    "mortalidad_elegible": 2200,
+    "mortalidad_depts": 25,
+    "vinculadas": {
+      "PM2.5 satelital": 1800,
+      "PISCO precipitación": 2200,
+      "Temperatura": 2200,
+      "Pobreza": 2200,
+      "Agua": 2200
+    },
+    "por_anio": [
+      {
+        "Anio": 2017,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2018,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2019,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2020,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2021,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2022,
+        "mortalidad": 300,
+        "pm25_satelital": 300,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2023,
+        "mortalidad": 300,
+        "pm25_satelital": 0,
+        "pisco": 300,
+        "temperatura": 300
+      },
+      {
+        "Anio": 2024,
+        "mortalidad": 100,
+        "pm25_satelital": 0,
+        "pisco": 100,
+        "temperatura": 100
+      }
+    ]
+  },
+  "coverage_sentence": "Se vincularon 1 775 de 2 200 unidades elegibles de mortalidad (80,7 %) con PM2.5 satelital, PISCO, temperatura y covariables; la principal pérdida fueron 400 unidades de 2023–2024 sin PM2.5 satelital y 25 de enero de 2017 sin mes previo.",
+  "join_audit": {
+    "mortalidad_elegible": 2200,
+    "pm25_satelital_vinculado": 1800,
+    "cohorte_completa": 1775,
+    "perdida_pm25_2023_2024": 400,
+    "perdida_lag_enero_2017": 25,
+    "cobertura_pct": 80.68
+  },
+  "source_trace": {
+    "old_dashboard": "Downloads/dashboard_riesgo_sanitario.html",
+    "auc_hardcoded": "líneas 252-254 (MODELS: 0.86, 0.84, 0.82)",
+    "shap_simulated": "líneas 326-334; calculado con RAW y coeficientes simulados",
+    "simulated_note": "barra lateral: 'Prototipo V1 · datos simulados'",
+    "current_dashboard": "04_Dashboard/dashboard_datos_reales.html",
+    "current_generator": "scripts/07_dashboard_real.py + scripts/dashboard_template.html"
+  },
+  "regression": [
+    {
+      "model_id": "Persistencia",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 0.961,
+      "rmse": 1.461,
+      "r2": 0.579,
+      "bias": 0.046,
+      "mae_ci95": [
+        0.875,
+        1.043
+      ],
+      "rmse_ci95": [
+        1.324,
+        1.593
+      ],
+      "r2_ci95": [
+        0.492,
+        0.644
+      ],
+      "bias_ci95": [
+        0.026,
+        0.066
+      ]
+    },
+    {
+      "model_id": "Ridge ambiental",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 1.891,
+      "rmse": 2.88,
+      "r2": -0.636,
+      "bias": -1.594,
+      "mae_ci95": [
+        1.634,
+        2.144
+      ],
+      "rmse_ci95": [
+        2.531,
+        3.188
+      ],
+      "r2_ci95": [
+        -0.915,
+        -0.415
+      ],
+      "bias_ci95": [
+        -1.935,
+        -1.212
+      ]
+    },
+    {
+      "model_id": "Random Forest ambiental",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 1.879,
+      "rmse": 2.851,
+      "r2": -0.603,
+      "bias": -1.503,
+      "mae_ci95": [
+        1.639,
+        2.096
+      ],
+      "rmse_ci95": [
+        2.511,
+        3.169
+      ],
+      "r2_ci95": [
+        -0.892,
+        -0.354
+      ],
+      "bias_ci95": [
+        -1.774,
+        -1.188
+      ]
+    },
+    {
+      "model_id": "Gradient Boosting ambiental",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 1.921,
+      "rmse": 2.939,
+      "r2": -0.703,
+      "bias": -1.583,
+      "mae_ci95": [
+        1.64,
+        2.174
+      ],
+      "rmse_ci95": [
+        2.539,
+        3.333
+      ],
+      "r2_ci95": [
+        -1.049,
+        -0.412
+      ],
+      "bias_ci95": [
+        -1.893,
+        -1.232
+      ]
+    },
+    {
+      "model_id": "Ridge + persistencia",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 0.953,
+      "rmse": 1.488,
+      "r2": 0.564,
+      "bias": -0.404,
+      "mae_ci95": [
+        0.864,
+        1.034
+      ],
+      "rmse_ci95": [
+        1.357,
+        1.62
+      ],
+      "r2_ci95": [
+        0.497,
+        0.616
+      ],
+      "bias_ci95": [
+        -0.509,
+        -0.296
+      ]
+    },
+    {
+      "model_id": "Random Forest + persistencia",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 1.18,
+      "rmse": 1.872,
+      "r2": 0.309,
+      "bias": 0.02,
+      "mae_ci95": [
+        1.045,
+        1.313
+      ],
+      "rmse_ci95": [
+        1.666,
+        2.071
+      ],
+      "r2_ci95": [
+        0.162,
+        0.423
+      ],
+      "bias_ci95": [
+        -0.106,
+        0.136
+      ]
+    },
+    {
+      "model_id": "Gradient Boosting + persistencia",
+      "task": "regression",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "n": 600,
+      "mae": 1.219,
+      "rmse": 1.93,
+      "r2": 0.265,
+      "bias": 0.114,
+      "mae_ci95": [
+        1.085,
+        1.346
+      ],
+      "rmse_ci95": [
+        1.739,
+        2.1
+      ],
+      "r2_ci95": [
+        0.1,
+        0.386
+      ],
+      "bias_ci95": [
+        -0.026,
+        0.239
+      ]
+    }
+  ],
+  "classification": [
+    {
+      "model_id": "Persistencia (score = mortalidad t-1)",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 507,
+      "prevalence": 0.825,
+      "tp": 472,
+      "fn": 23,
+      "fp": 35,
+      "tn": 70,
+      "sensitivity": 0.954,
+      "ppv": 0.931,
+      "specificity": 0.667,
+      "f1": 0.942,
+      "auc": 0.915,
+      "ap": 0.978,
+      "brier": null,
+      "threshold": 3.185,
+      "auc_ci95": [
+        0.871,
+        0.941
+      ],
+      "ap_ci95": [
+        0.963,
+        0.989
+      ],
+      "brier_ci95": null,
+      "score_type": "decision_score (tasa, no probabilidad)"
+    },
+    {
+      "model_id": "Logística ambiental",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 209,
+      "prevalence": 0.825,
+      "tp": 172,
+      "fn": 323,
+      "fp": 37,
+      "tn": 68,
+      "sensitivity": 0.347,
+      "ppv": 0.823,
+      "specificity": 0.648,
+      "f1": 0.489,
+      "auc": 0.509,
+      "ap": 0.829,
+      "brier": 0.328,
+      "threshold": 0.504,
+      "auc_ci95": [
+        0.338,
+        0.657
+      ],
+      "ap_ci95": [
+        0.752,
+        0.896
+      ],
+      "brier_ci95": [
+        0.283,
+        0.372
+      ]
+    },
+    {
+      "model_id": "Random Forest ambiental",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 290,
+      "prevalence": 0.825,
+      "tp": 253,
+      "fn": 242,
+      "fp": 37,
+      "tn": 68,
+      "sensitivity": 0.511,
+      "ppv": 0.872,
+      "specificity": 0.648,
+      "f1": 0.645,
+      "auc": 0.627,
+      "ap": 0.864,
+      "brier": 0.288,
+      "threshold": 0.55,
+      "auc_ci95": [
+        0.427,
+        0.762
+      ],
+      "ap_ci95": [
+        0.805,
+        0.924
+      ],
+      "brier_ci95": [
+        0.222,
+        0.361
+      ]
+    },
+    {
+      "model_id": "Gradient Boosting ambiental",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 285,
+      "prevalence": 0.825,
+      "tp": 246,
+      "fn": 249,
+      "fp": 39,
+      "tn": 66,
+      "sensitivity": 0.497,
+      "ppv": 0.863,
+      "specificity": 0.629,
+      "f1": 0.631,
+      "auc": 0.605,
+      "ap": 0.881,
+      "brier": 0.318,
+      "threshold": 0.486,
+      "auc_ci95": [
+        0.431,
+        0.729
+      ],
+      "ap_ci95": [
+        0.819,
+        0.931
+      ],
+      "brier_ci95": [
+        0.246,
+        0.395
+      ]
+    },
+    {
+      "model_id": "Logística + persistencia",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 483,
+      "prevalence": 0.825,
+      "tp": 457,
+      "fn": 38,
+      "fp": 26,
+      "tn": 79,
+      "sensitivity": 0.923,
+      "ppv": 0.946,
+      "specificity": 0.752,
+      "f1": 0.935,
+      "auc": 0.909,
+      "ap": 0.976,
+      "brier": 0.085,
+      "threshold": 0.52,
+      "auc_ci95": [
+        0.867,
+        0.935
+      ],
+      "ap_ci95": [
+        0.96,
+        0.987
+      ],
+      "brier_ci95": [
+        0.06,
+        0.11
+      ]
+    },
+    {
+      "model_id": "Random Forest + persistencia",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 502,
+      "prevalence": 0.825,
+      "tp": 469,
+      "fn": 26,
+      "fp": 33,
+      "tn": 72,
+      "sensitivity": 0.947,
+      "ppv": 0.934,
+      "specificity": 0.686,
+      "f1": 0.941,
+      "auc": 0.878,
+      "ap": 0.962,
+      "brier": 0.087,
+      "threshold": 0.494,
+      "auc_ci95": [
+        0.833,
+        0.911
+      ],
+      "ap_ci95": [
+        0.938,
+        0.978
+      ],
+      "brier_ci95": [
+        0.063,
+        0.112
+      ]
+    },
+    {
+      "model_id": "Gradient Boosting + persistencia",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 501,
+      "prevalence": 0.825,
+      "tp": 468,
+      "fn": 27,
+      "fp": 33,
+      "tn": 72,
+      "sensitivity": 0.945,
+      "ppv": 0.934,
+      "specificity": 0.686,
+      "f1": 0.94,
+      "auc": 0.898,
+      "ap": 0.972,
+      "brier": 0.08,
+      "threshold": 0.542,
+      "auc_ci95": [
+        0.858,
+        0.926
+      ],
+      "ap_ci95": [
+        0.954,
+        0.984
+      ],
+      "brier_ci95": [
+        0.056,
+        0.106
+      ]
+    },
+    {
+      "model_id": "Logística persistencia",
+      "task": "classification",
+      "n_train": 1175,
+      "n_test": 600,
+      "depts_test": 25,
+      "period_test": "2021-01 a 2022-12",
+      "event_definition": "mortalidad > 3.224500 (mediana de entrenamiento)",
+      "n": 600,
+      "events": 495,
+      "alerts": 507,
+      "prevalence": 0.825,
+      "tp": 472,
+      "fn": 23,
+      "fp": 35,
+      "tn": 70,
+      "sensitivity": 0.954,
+      "ppv": 0.931,
+      "specificity": 0.667,
+      "f1": 0.942,
+      "auc": 0.915,
+      "ap": 0.978,
+      "brier": 0.077,
+      "threshold": 0.507,
+      "auc_ci95": [
+        0.871,
+        0.941
+      ],
+      "ap_ci95": [
+        0.963,
+        0.989
+      ],
+      "brier_ci95": [
+        0.056,
+        0.099
+      ]
+    }
+  ],
+  "shap": {
+    "model_id": "Random Forest ambiental",
+    "scope": "Prueba temporal-2021-2022; 600 observaciones; media |SHAP|",
+    "features": {
+      "PM2.5 (t-1)": 0.126,
+      "Precipitación (t-1)": 0.1617,
+      "Temperatura (t-1)": 0.2396,
+      "Pobreza (año t-1)": 0.3581,
+      "Agua (año t-1)": 0.2216,
+      "Mes sin": 0.0755,
+      "Mes cos": 0.1553
+    }
+  }
+}

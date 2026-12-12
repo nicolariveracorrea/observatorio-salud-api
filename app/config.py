@@ -114,6 +114,10 @@ class Settings:
     bot_interval_hours: int = field(default_factory=lambda: _env_int("OBS_BOT_INTERVAL_HOURS", 5))
     bot_max_items: int = field(default_factory=lambda: _env_int("OBS_BOT_MAX_ITEMS", 8))
     bot_autorun: bool = field(default_factory=lambda: _env_bool("OBS_BOT_AUTORUN", True))
+    model_autotrain: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_AUTOTRAIN", True))
+    model_interval_hours: int = field(default_factory=lambda: _env_int("OBS_MODEL_INTERVAL_HOURS", 24))
+    model_fast: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_FAST", False))
+    model_artifact_dir: Path | None = None
 
     def __post_init__(self) -> None:
         self.base_dir = Path(self.base_dir).expanduser().resolve()
@@ -132,6 +136,18 @@ class Settings:
             )
         else:
             self.model_summary_path = Path(self.model_summary_path).expanduser().resolve()
+        # En un despliegue independiente (por ejemplo Render) no existe la
+        # carpeta del proyecto original. Se usa la copia versionada del
+        # resumen base que viaja con el backend.
+        if not self.model_summary_path.exists():
+            fallback = BASE_DIR / "training" / "data" / "resumen_base.json"
+            if fallback.exists():
+                self.model_summary_path = fallback.resolve()
+        if self.model_artifact_dir is None:
+            self.model_artifact_dir = self.data_dir / "models"
+        else:
+            self.model_artifact_dir = Path(self.model_artifact_dir).expanduser().resolve()
+        self.model_interval_hours = max(1, int(self.model_interval_hours))
         if self.bot_enabled is None:
             # Por defecto el bot se activa solo si hay clave de NVIDIA. En tests
             # (env="test") queda apagado para no lanzar red sin querer.
@@ -145,6 +161,8 @@ class Settings:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.model_artifact_dir is not None:
+            self.model_artifact_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def from_env(cls) -> "Settings":
