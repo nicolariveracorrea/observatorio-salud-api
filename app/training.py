@@ -35,7 +35,12 @@ try:  # Dependencias pesadas: el backend debe seguir arrancando sin ellas.
     import joblib
     import numpy as np
     import pandas as pd
-    from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+    from sklearn.ensemble import (
+        GradientBoostingClassifier,
+        GradientBoostingRegressor,
+        RandomForestClassifier,
+        RandomForestRegressor,
+    )
     from sklearn.linear_model import LogisticRegression, Ridge
     from sklearn.metrics import (
         confusion_matrix,
@@ -50,7 +55,8 @@ try:  # Dependencias pesadas: el backend debe seguir arrancando sin ellas.
     TRAINING_IMPORT_ERROR: str | None = None
 except Exception as exc:  # noqa: BLE001 - se reporta en la UI, no se oculta
     joblib = np = pd = None  # type: ignore[assignment]
-    GradientBoostingRegressor = RandomForestRegressor = None  # type: ignore[assignment]
+    GradientBoostingClassifier = GradientBoostingRegressor = None  # type: ignore[assignment]
+    RandomForestClassifier = RandomForestRegressor = None  # type: ignore[assignment]
     LogisticRegression = Ridge = None  # type: ignore[assignment]
     confusion_matrix = mean_absolute_error = mean_squared_error = None  # type: ignore[assignment]
     r2_score = roc_auc_score = None  # type: ignore[assignment]
@@ -166,6 +172,38 @@ def _model_specs(fast: bool) -> dict[str, Any]:
     }
 
 
+def _classification_specs(fast: bool, env_features: list[str], all_features: list[str]) -> list[tuple[str, Any, list[str]]]:
+    trees = 120 if fast else 600
+    boosting = 60 if fast else 300
+    logistic = lambda: make_pipeline(  # noqa: E731 - constructor simple y legible
+        StandardScaler(),
+        LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000, random_state=42),
+    )
+    forest = lambda: RandomForestClassifier(  # noqa: E731
+        n_estimators=trees,
+        min_samples_leaf=5,
+        max_features=0.8,
+        class_weight="balanced",
+        random_state=42,
+        n_jobs=1,
+    )
+    boost = lambda: GradientBoostingClassifier(  # noqa: E731
+        n_estimators=boosting,
+        max_depth=2,
+        learning_rate=0.03,
+        subsample=0.8,
+        random_state=42,
+    )
+    return [
+        ("Logística ambiental", logistic(), env_features),
+        ("Random Forest ambiental", forest(), env_features),
+        ("Gradient Boosting ambiental", boost(), env_features),
+        ("Logística + persistencia", logistic(), all_features),
+        ("Random Forest + persistencia", forest(), all_features),
+        ("Gradient Boosting + persistencia", boost(), all_features),
+    ]
+
+
 def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
     if TRAINING_IMPORT_ERROR is not None:
         raise RuntimeError(f"Faltan dependencias de entrenamiento: {TRAINING_IMPORT_ERROR}")
@@ -241,14 +279,9 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
         }
     )
 
-    for name, features in (
-        ("Logística ambiental", env_features),
-        ("Logística + persistencia", all_features),
+    for name, model, features in _classification_specs(
+        settings.model_fast, env_features, all_features
     ):
-        model = make_pipeline(
-            StandardScaler(),
-            LogisticRegression(C=0.5, class_weight="balanced", max_iter=2000, random_state=42),
-        )
         model.fit(train[features].to_numpy(float), y_train_bin)
         train_score = model.predict_proba(train[features].to_numpy(float))[:, 1]
         threshold = float(np.quantile(train_score, 1 - prevalence))
