@@ -356,6 +356,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "version": settings.version,
             "env": settings.env,
             "database": database,
+            "radar_interval_minutes": settings.bot_interval_minutes,
             "time": _now(),
         }
 
