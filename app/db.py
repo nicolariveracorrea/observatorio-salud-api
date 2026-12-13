@@ -99,6 +99,37 @@ CREATE INDEX IF NOT EXISTS idx_docs_created ON documents(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_docs_sha ON documents(sha256);
 CREATE INDEX IF NOT EXISTS idx_docs_territory ON documents(territory);
 
+CREATE TABLE IF NOT EXISTS evidence_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    territory TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    study_type TEXT NOT NULL DEFAULT '',
+    exposure TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL DEFAULT '',
+    effect_direction TEXT NOT NULL DEFAULT 'no_especificado'
+        CHECK (effect_direction IN ('aumenta', 'disminuye', 'sin_efecto', 'mixto', 'no_especificado')),
+    effect_size REAL,
+    effect_unit TEXT NOT NULL DEFAULT '',
+    ci_low REAL,
+    ci_high REAL,
+    population TEXT NOT NULL DEFAULT '',
+    key_finding TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL DEFAULT '',
+    confidence INTEGER NOT NULL DEFAULT 0 CHECK (confidence BETWEEN 0 AND 100),
+    status TEXT NOT NULL DEFAULT 'pendiente'
+        CHECK (status IN ('pendiente', 'aprobado', 'rechazado')),
+    raw_json TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    reviewed_at TEXT,
+    review_notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_document ON evidence_records(document_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_status ON evidence_records(status);
+CREATE INDEX IF NOT EXISTS idx_evidence_territory ON evidence_records(territory, year);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -221,7 +252,7 @@ def init_db(settings: Settings) -> None:
         for name, ddl in MODEL_RUN_MIGRATIONS.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE model_runs ADD COLUMN {name} {ddl}")
-        conn.execute("PRAGMA user_version = 2")
+        conn.execute("PRAGMA user_version = 3")
 
 
 def seed_admin(settings: Settings) -> None:

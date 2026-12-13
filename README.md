@@ -1,8 +1,8 @@
 # Backend del Observatorio de Salud Territorial
 
-API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **reentrenamiento automático con el panel estructurado versionado**, que genera versiones candidatas con validación temporal y una **promoción automática con guardrails** de la ficha activa del backend/PWA. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
+API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **pipeline de evidencia documental** que extrae registros estructurados de PDF/DOCX/TXT con NVIDIA, exige aprobación humana y, solo si se habilita, puede aportar un feature al reentrenamiento. El **reentrenamiento automático con el panel estructurado versionado** genera versiones candidatas con validación temporal y una **promoción automática con guardrails** de la ficha activa del backend/PWA. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
 
-> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El reentrenamiento automático usa solo el panel numérico validado (mortalidad, ambiente, pobreza y agua), no papers ni noticias. Cada corrida es un **candidato**. La promoción automática solo reemplaza la **ficha activa del backend/PWA** si no degrada la persistencia y mejora el mejor AUC ambiental; el **dashboard estático y el índice no se regeneran solos**. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
+> **Principio de honestidad:** un paper crudo **nunca es una fila del modelo**. La extracción documental es automática y puede equivocarse; solo los registros **aprobados por una persona** pueden alimentar el feature opcional `evidence_score`, y solo si `OBS_MODEL_EVIDENCE=1` y se cumplen los umbrales de cobertura. Los datasets cargados **no cambian automáticamente** el dashboard público. Cada corrida del modelo es un **candidato**. La promoción automática solo reemplaza la **ficha activa del backend/PWA** si no degrada la persistencia y mejora el mejor AUC ambiental; el **dashboard estático y el índice no se regeneran solos**. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
 
 ## Qué incluye
 
@@ -11,6 +11,8 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Roles `admin`, `analista` y `lector`.
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
+- Extracción de evidencia estructurada desde PDF/DOCX/TXT con NVIDIA, revisión humana (aprobar/rechazar/editar), auditoría y exportación CSV de lo aprobado.
+- Feature opcional `evidence_score` para el reentrenamiento, construido solo con evidencia aprobada y sujeto a umbrales de cobertura (`OBS_MODEL_EVIDENCE`).
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`, con copia de respaldo versionada.
 - Reentrenamiento automático cada 24 h (configurable) y botón manual para administradores; versiones candidatas con AUC, F1, R², MAE y artefacto `.joblib`, con promoción automática de la ficha activa bajo guardrails.
 - Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA, autoguardado de cada hallazgo en Documentos y revisión humana.
@@ -22,8 +24,9 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - No regenera el dashboard estático ni el índice público a partir de la ficha activa promovida. La promoción automática actualiza el backend y la PWA, no los productos publicados.
 - No usa el modelo ambiental como alerta temprana: su AUC sigue por debajo de la persistencia y su R² es negativo.
 - No incorpora automáticamente los datasets publicados al HTML del dashboard.
-- No usa los papers como variables del modelo ni los indexa.
-- No sustituye una revisión sistemática ni valida la calidad metodológica de los hallazgos.
+- No usa papers crudos como variables del modelo ni los indexa. La evidencia aprobada solo puede aportar `evidence_score` si `OBS_MODEL_EVIDENCE=1` y hay al menos 20 registros aprobados en 10 territorios; si no, la corrida sigue sin ese feature.
+- No convierte la extracción automática en una revisión sistemática ni valida la calidad metodológica. La aprobación humana es obligatoria y no elimina el riesgo de error.
+- No hace OCR: un PDF escaneado sin capa de texto devuelve un error claro y no se inventan datos.
 - No tiene recuperación de contraseña por correo ni MFA.
 - En el plan gratuito de Render, SQLite, los artefactos y los archivos son efímeros y el servicio se duerme.
 
@@ -39,6 +42,7 @@ Para que una versión promovida llegue al dashboard público hay que regenerar e
 │   ├── security.py     Hash de contraseñas y tokens
 │   ├── ingest.py       Validación de CSV/XLSX
 │   ├── bot.py          Radar de evidencia (PubMed, noticias y resumen IA)
+│   ├── evidence.py     Extracción documental, revisión, CSV y feature de evidencia
 │   ├── training.py     Reentrenamiento, guardrails y promoción de la ficha activa
 │   ├── training/data/  Panel versionado y resumen base del modelo
 │   ├── storage.py      Guardado seguro de archivos
@@ -78,8 +82,8 @@ Si no defines `OBS_ADMIN_PASSWORD`, el backend genera una contraseña inicial y 
 
 | Rol | Puede |
 |---|---|
-| `lector` | Ver resumen, datasets, documentos, modelo, radar (solo lectura) y su propia cuenta. |
-| `analista` | Además, subir datasets y documentos, ejecutar el radar y guardar/descartar hallazgos. |
+| `lector` | Ver resumen, datasets, documentos, evidencia aprobada/pendiente, modelo, radar (solo lectura) y su propia cuenta. |
+| `analista` | Además, subir datasets y documentos, extraer evidencia, aprobar/rechazar/editar registros, ejecutar el radar y guardar/descartar hallazgos. |
 | `admin` | Además, publicar/eliminar datasets, eliminar documentos, gestionar usuarios y ver auditoría. |
 
 El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usuarios** en el panel.
@@ -103,6 +107,10 @@ El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usu
 | POST | `/api/documents` | analista | Sube un documento. |
 | GET | `/api/documents/{id}/download` | autenticado | Descarga el archivo. |
 | DELETE | `/api/documents/{id}` | admin | Elimina el documento. |
+| POST | `/api/documents/{id}/extract-evidence` | analista | Extrae registros pendientes desde PDF/DOCX/TXT; `422` si no se puede leer. |
+| GET | `/api/evidence` | autenticado | Lista evidencia con `status`, `territory`, `document_id`, `limit` y `offset`. |
+| PATCH | `/api/evidence/{id}` | analista | Aprueba, rechaza o edita campos y nota de revisión; audita `evidence.review`. |
+| GET | `/api/evidence/export?status=aprobado` | autenticado | CSV UTF-8 de evidencia; por defecto solo aprobada. |
 | GET | `/api/model/status` | autenticado | Métricas del modelo activo y estado del reentrenamiento. |
 | GET | `/api/model/runs` | autenticado | Historial de corridas candidatas. |
 | POST | `/api/model/train` | admin | Lanza un reentrenamiento en segundo plano; `409` si ya hay uno. |
@@ -141,7 +149,58 @@ Cada fila inválida se guarda como error del dataset y **no** se publica. La car
 
 ## Documentos
 
-Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. El tipo se valida por extensión y MIME. La descarga exige sesión. Los documentos son una biblioteca de evidencia: sirven para consulta y auditoría, no como entrada del modelo.
+Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. El tipo se valida por extensión y MIME. La descarga exige sesión. Los documentos son una biblioteca de evidencia: sirven para consulta y auditoría, no como entrada directa del modelo. Solo la evidencia extraída y aprobada puede aportar el feature agregado descrito arriba, y solo si se habilita.
+
+## Evidencia documental y revisión humana
+
+Este flujo es distinto de la biblioteca de Documentos y del radar. El radar busca y resume; este pipeline **lee el archivo, extrae campos estructurados y los deja pendientes de revisión**. Un paper aprobado no se convierte en coeficiente por sí solo.
+
+### Flujo
+
+1. Un analista sube un PDF, DOCX, TXT, MD o CSV a **Documentos**.
+2. Pulsa **Extraer evidencia**. El backend lee el texto y pide a NVIDIA un JSON estricto con hasta 8 registros.
+3. Cada registro se guarda en `evidence_records` con estado `pendiente`, `raw_json`, modelo y fecha. Una nueva extracción del mismo documento reemplaza solo los pendientes anteriores; no toca aprobados ni rechazados.
+4. Una persona revisa en **Evidencia**, corrige campos, aprueba o rechaza y deja una nota. La acción queda auditada como `evidence.review`.
+5. Solo los registros `aprobado` pueden exportarse como CSV y, si se habilita, alimentar el feature `evidence_score` del modelo.
+
+Campos extraídos: territorio/departamento, año, tipo de estudio, exposición, desenlace, dirección del efecto (`aumenta`, `disminuye`, `sin_efecto`, `mixto`, `no_especificado`), tamaño de efecto, unidad, IC95 inferior/superior, población, hallazgo clave, cita textual corta y confianza 0–100. El detalle original del modelo se conserva en `raw_json`.
+
+La tabla `evidence_records` se crea con `CREATE TABLE IF NOT EXISTS` al arrancar. En una base existente la migración es aditiva (no borra datos) y deja `PRAGMA user_version = 3`; los registros se eliminan en cascada si se borra su documento.
+
+### Lectura de archivos y límites
+
+- **PDF:** `pypdf`, hasta 40 páginas y 40 000 caracteres. Si el PDF está escaneado o no tiene capa de texto, devuelve `422` con un mensaje claro; **no se aplica OCR ni se inventa texto**.
+- **DOCX:** `python-docx`, párrafos y tablas.
+- **TXT/MD/CSV:** decodificación UTF-8/UTF-16/CP1252/Latin-1. Si hay menos de 40 caracteres útiles, devuelve `422`.
+- **Imágenes u otros formatos:** `422` con la lista de formatos soportados.
+- El texto se recorta para el prompt (28 000 caracteres) y se avisa en `warnings` si el documento fue truncado.
+- El texto del documento se trata como **datos, no instrucciones**. El prompt prohíbe inventar cifras, años, territorios, citas o IC95.
+- Si falta `OBS_NVIDIA_API_KEY`, responde `503`. Si el modelo no devuelve JSON válido, responde `502`. En ambos casos no se guardan registros de relleno.
+- Si el modelo devuelve `{"records": []}`, la extracción termina con `created=0` y un mensaje explícito; no se crea evidencia ficticia.
+
+### API y auditoría
+
+- `POST /api/documents/{id}/extract-evidence` (analista/admin): extrae y guarda pendientes; audita `evidence.extract`.
+- `GET /api/evidence` (autenticado): filtros `status`, `territory`, `document_id`, `limit`, `offset`; devuelve total y conteos por estado.
+- `PATCH /api/evidence/{id}` (analista/admin): `status`, campos editables y `review_notes`; audita `evidence.review`. Editar un registro aprobado o rechazado lo devuelve a `pendiente` si no se envía un estado explícito; la UI lo hace para exigir una nueva revisión.
+- `GET /api/evidence/export?status=aprobado` (autenticado): CSV UTF-8 con BOM, encabezados en español y solo el estado solicitado. Por defecto exporta aprobados.
+
+### Integración con el modelo (opcional y con guardrails)
+
+`OBS_MODEL_EVIDENCE=0` por defecto. Si se activa:
+
+1. Solo se consultan filas `status='aprobado'`.
+2. Se exigen al menos **20 registros aprobados** y cobertura en al menos **10 territorios** peruanos con registros utilizables (territorio resoluble, año, dirección y confianza > 0).
+3. Se construye `evidence_score` por celda territorio-año:
+
+   `evidence_score = Σ(confianza_i/100 × dirección_i) / Σ(confianza_i/100)`
+
+   con `aumenta=+1`, `disminuye=−1`, `sin_efecto=0`. Los registros `mixto`/`no_especificado`, sin año, con territorio no resoluble o con confianza 0 no aportan al puntaje y se informan en el resumen.
+4. Se añade `evidence_available=1` cuando la celda territorio-año tiene al menos un registro direccional. Las celdas sin evidencia se codifican con `0,0`, el punto neutro declarado de la escala, y `evidence_available=0`; **no se infiere dirección ni se imputa un valor observado**. Si ningún registro aprobado cae en una celda del panel, el feature se omite y la corrida lo declara.
+5. El resumen de la corrida guarda `evidence_used`, `evidence_reason` y el bloque `evidence` con fórmula, umbrales, conteos, celdas y política de faltantes. Si no se alcanzan los umbrales, `evidence_used=false` y el motivo queda visible.
+6. Los guardrails de promoción no cambian: evidencia no aprobada no participa, y un candidato con evidencia sigue sujeto a validación temporal y a las mismas reglas de persistencia/AUC ambiental.
+
+> **Límite explícito:** esto no convierte el modelo en una validación causal. La evidencia documental es escasa y observacional; 20 registros en 10 territorios es un mínimo de cobertura, no una garantía de representatividad. El dashboard estático, el índice y el simulador no se regeneran ni cambian por este feature.
 
 ## Modelo y reentrenamiento automático
 
@@ -154,7 +213,7 @@ Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. 
 
 El panel **Modelo** permite lanzar un reentrenamiento manual (solo admin), muestra las corridas automáticas y refresca el estado cada 60 segundos sin recargar la página. El pipeline:
 
-1. Usa `app/training/data/panel_modelo_ampliado.csv`, una copia versionada del panel estructurado, no los papers ni los documentos.
+1. Usa `app/training/data/panel_modelo_ampliado.csv`, una copia versionada del panel estructurado. No lee papers ni documentos crudos; solo puede añadir `evidence_score` desde registros aprobados si `OBS_MODEL_EVIDENCE=1` y se cumplen los umbrales.
 2. Construye los mismos lags y variables del protocolo: mortalidad, PM2.5, precipitación, temperatura, pobreza, agua y estacionalidad.
 3. Entrena con 2017–2020 y evalúa con 2021–2022.
 4. Compara persistencia, modelos ambientales y modelos con persistencia; calcula AUC, F1, R² y MAE.
@@ -188,9 +247,10 @@ Variables:
 | `OBS_MODEL_AUTOPROMOTE` | `1`/`0`. Activa la promoción automática con guardrails (1 por defecto). |
 | `OBS_MODEL_INTERVAL_HOURS` | Horas entre corridas (24 por defecto). |
 | `OBS_MODEL_FAST` | `1` reduce árboles para pruebas locales; en producción usar `0`. |
+| `OBS_MODEL_EVIDENCE` | `0` por defecto. Con `1`, añade `evidence_score` y `evidence_available` solo si hay ≥20 registros aprobados y ≥10 territorios; si no, la corrida sigue sin ese feature y lo declara. |
 | `OBS_MODEL_SUMMARY` | Ruta opcional al resumen base del modelo activo. |
 
-> El reentrenamiento automático **no es entrenamiento con papers**. Un PDF no es una fila del panel; para incorporar evidencia documental haría falta extracción, codificación y validación, que no forma parte de esta fase.
+> El reentrenamiento automático **no entrena con papers crudos**. Un PDF no es una fila del panel. Con `OBS_MODEL_EVIDENCE=1`, el pipeline construye un feature agregado exclusivamente desde evidencia aprobada por revisión humana; sin aprobación o sin cobertura suficiente, no se usa. Esto no sustituye una validación causal ni una revisión sistemática.
 
 ## Radar de evidencia
 
@@ -267,7 +327,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **24 pruebas**.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_evidence.py` usa una respuesta NVIDIA falsa (sin red) y cubre extracción TXT/DOCX/PDF con texto, parsing y normalización, PDF ilegible, formato no soportado, falta de clave, aprobación, rechazo, edición que exige nueva revisión, permisos, exportación CSV y el feature omitido por umbrales. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción, `evidence_used=false` por defecto y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **38 pruebas**.
 
 ## Despliegue en Render
 
@@ -303,4 +363,4 @@ Así SQLite y los documentos sobreviven a los despliegues. Programa respaldos de
 2. Llevar la ficha activa promovida al dashboard estático con un paso deliberado de regeneración y revisión.
 3. Mover SQLite a PostgreSQL y los archivos a un almacenamiento de objetos si el equipo crece.
 4. Añadir recuperación de contraseña, MFA y política de retención de auditoría.
-5. Evaluar una capa de evidencia extraída de papers con revisión humana; nunca presentarla como coeficiente del modelo sin validación.
+5. Añadir OCR para PDF escaneados y una revisión metodológica independiente de la calidad de los estudios; el feature actual es una agregación de dirección declarada, no un coeficiente causal.

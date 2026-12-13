@@ -11,6 +11,12 @@ const state = {
   page: "resumen",
   docs: [],
   docQuery: "",
+  evidence: [],
+  evidenceTotal: 0,
+  evidenceCounts: { pendiente: 0, aprobado: 0, rechazado: 0 },
+  evidenceStatus: "",
+  evidenceTerritory: "",
+  evidenceOffset: 0,
   radarStatus: null,
   radarFindings: [],
   radarFilter: "",
@@ -25,6 +31,7 @@ const PAGES = {
   resumen: { title: "Resumen", icon: "◧" },
   datos: { title: "Datos", icon: "▤" },
   documentos: { title: "Documentos", icon: "▣" },
+  evidencia: { title: "Evidencia", icon: "◇" },
   modelo: { title: "Modelo", icon: "◈" },
   radar: { title: "Radar", icon: "◉" },
   usuarios: { title: "Usuarios", icon: "◎", admin: true },
@@ -86,6 +93,29 @@ function runStatusLabel(status) {
 }
 function sourceLabel(source) {
   return { pubmed: "PubMed", news: "Google News" }[source] || source || "Fuente";
+}
+function evidenceStatusLabel(status) {
+  return { pendiente: "Pendiente", aprobado: "Aprobado", rechazado: "Rechazado" }[status] || status || "—";
+}
+function evidenceStatusClass(status) {
+  return status === "aprobado" ? "ok" : status === "rechazado" ? "bad" : "warn";
+}
+function evidenceDirectionLabel(direction) {
+  return {
+    aumenta: "Aumenta",
+    disminuye: "Disminuye",
+    sin_efecto: "Sin efecto",
+    mixto: "Mixto",
+    no_especificado: "No especificado",
+  }[direction] || direction || "No especificado";
+}
+function evidenceEffectText(item) {
+  if (item.effect_size == null) return "Sin tamaño de efecto reportado";
+  const unit = item.effect_unit ? ` ${item.effect_unit}` : "";
+  const ci = item.ci_low != null && item.ci_high != null
+    ? ` (IC95 ${fmtDec(item.ci_low, 2)}–${fmtDec(item.ci_high, 2)})`
+    : "";
+  return `${fmtDec(item.effect_size, 2)}${unit}${ci}`;
 }
 function safeHref(value) {
   try {
@@ -186,6 +216,7 @@ async function navigate(page) {
     if (page === "resumen") await renderResumen();
     if (page === "datos") await renderDatos();
     if (page === "documentos") await renderDocumentos();
+    if (page === "evidencia") await renderEvidencia();
     if (page === "modelo") await renderModelo();
     if (page === "radar") await renderRadar();
     if (page === "usuarios") await renderUsuarios();
@@ -278,9 +309,10 @@ async function renderResumen() {
           <div class="mini-list">
             <div><span>Último conjunto de datos</span><b>${state.stats.last_dataset ? esc(state.stats.last_dataset.name) : "Sin cargas"}</b></div>
             <div><span>Último documento</span><b>${state.stats.last_document ? esc(state.stats.last_document.title) : "Sin documentos"}</b></div>
+            <div><span>Evidencia pendiente / aprobada</span><b>${fmtNum(c.evidence_pending || 0)} / ${fmtNum(c.evidence_approved || 0)}</b></div>
             <div><span>Errores de validación acumulados</span><b>${fmtNum(c.errors)}</b></div>
           </div>
-          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni disparan un reentrenamiento; el modelo se reentrena con el panel versionado según su programación.</p>
+          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni disparan un reentrenamiento. La extracción de evidencia crea registros pendientes: solo la evidencia aprobada puede usarse, y solo si <code>OBS_MODEL_EVIDENCE</code> está activo y hay cobertura suficiente.</p>
         </div>
       </div>
       <div class="card">
@@ -426,7 +458,8 @@ async function renderDocumentos() {
   const options = (state.meta.territories || []).map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join("");
   $("#page").innerHTML = `
     <div class="page-head"><div><h2>Biblioteca de evidencia</h2>
-      <p>Papers, informes y notas de vigilancia compartidos por el equipo. Son apoyo documental: no entrenan ni modifican el modelo.</p></div></div>
+      <p>Papers, informes y notas de vigilancia compartidos por el equipo. La extracción de evidencia es automática; una persona debe revisarla antes de usarla.</p></div></div>
+    <div class="banner"><div class="b-ico">i</div><div><b>Revisión humana obligatoria.</b>La extracción es automática y requiere revisión; solo la evidencia aprobada puede usarse. No entrena automáticamente.</div></div>
     ${canUpload ? `<section class="card mb">
       <div class="card-head"><div><h3>Subir documentos</h3><div class="sub">PDF, DOCX, TXT, MD, CSV o imágenes · hasta 25 MB por archivo</div></div></div>
       <div class="card-body"><form id="docForm" class="form-grid">
@@ -437,7 +470,7 @@ async function renderDocumentos() {
         <label>Tema<input name="topic" placeholder="Vigilancia epidemiológica, calidad del aire…"></label>
         <label>Nota<input name="notes" placeholder="Hallazgo principal o uso previsto"></label>
         <div class="full"><div class="drop" id="docDrop"><b>Arrastra el documento o haz clic para elegirlo</b><small>Se guarda en el servidor y queda disponible para todo el equipo con acceso.</small><input id="docFile" name="file" type="file" required hidden></div><div class="file-name" id="docFileName"></div></div>
-        <div class="full actions"><button class="btn primary" id="docSubmit" type="submit">Subir documento</button><span class="note">No se usa para reentrenar el modelo.</span></div>
+        <div class="full actions"><button class="btn primary" id="docSubmit" type="submit">Subir documento</button><span class="note">Subir un paper no entrena el modelo. La extracción crea registros pendientes de revisión.</span></div>
       </form></div></section>` : `<div class="banner"><div class="b-ico">i</div><div>Tu rol es de lectura: puedes consultar y descargar documentos, pero no subirlos.</div></div>`}
     <section class="card">
       <div class="card-head"><div><h3>Documentos disponibles</h3><div class="sub" id="docCount">—</div></div><input class="search" id="docSearch" placeholder="Buscar por título, autor, tema…" value="${esc(state.docQuery)}"></div>
@@ -500,10 +533,12 @@ async function loadDocs(isAdmin, canUpload) {
         ${d.notes ? `<div class="doc-note">${esc(d.notes)}</div>` : ""}
         <div class="doc-actions">
           <button class="btn small" data-doc-dl="${esc(d.id)}" data-doc-name="${esc(d.filename)}">Descargar</button>
+          ${canUpload ? `<button class="btn small" data-doc-extract="${esc(d.id)}" type="button">Extraer evidencia</button>` : ""}
           ${isAdmin ? `<button class="btn small danger" data-doc-del="${esc(d.id)}">Eliminar</button>` : ""}
         </div></article>`;
     }).join("");
     $$("[data-doc-dl]", grid).forEach((b) => b.onclick = () => downloadDoc(b.dataset.docDl, b.dataset.docName));
+    $$("[data-doc-extract]", grid).forEach((b) => b.onclick = () => extractEvidenceFromDoc(b.dataset.docExtract, b));
     $$("[data-doc-del]", grid).forEach((b) => b.onclick = () => deleteDoc(b.dataset.docDel));
   } catch (err) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${esc(err.message)}</div>`;
@@ -527,6 +562,266 @@ async function deleteDoc(id) {
     await loadDocs(state.user.role === "admin", state.user.role !== "lector");
     await refreshStats();
   } catch (err) { toast(err.message, "bad"); }
+}
+
+async function extractEvidenceFromDoc(id, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = "Extrayendo…";
+  try {
+    const result = await api(`/documents/${id}/extract-evidence`, { method: "POST" });
+    if (result.created) {
+      const warning = result.warnings && result.warnings.length ? ` ${result.warnings.join(" ")}` : "";
+      toast(`${result.created} registro(s) pendiente(s). Revísalos en Evidencia.${warning}`, "ok");
+    } else {
+      toast(result.message || "El documento no tiene evidencia estructurada extraíble.", "bad");
+    }
+    await refreshStats();
+  } catch (err) {
+    toast(err.message, "bad");
+  } finally {
+    button.disabled = false;
+    button.textContent = original;
+  }
+}
+
+/* ---------------------------------------------------------------- evidencia */
+async function renderEvidencia() {
+  const canReview = state.user.role !== "lector";
+  const departments = state.meta.departments || [];
+  const territoryOptions = [
+    `<option value="">Todos los territorios</option>`,
+    ...departments.map((d) => `<option value="${esc(d.name)}" ${state.evidenceTerritory === d.name ? "selected" : ""}>${esc(d.name)}</option>`),
+    `<option value="Perú" ${state.evidenceTerritory === "Perú" ? "selected" : ""}>Perú (nacional)</option>`,
+    `<option value="Latinoamérica" ${state.evidenceTerritory === "Latinoamérica" ? "selected" : ""}>Latinoamérica</option>`,
+    `<option value="Global" ${state.evidenceTerritory === "Global" ? "selected" : ""}>Global</option>`,
+  ].join("");
+  const statusOptions = [
+    ["", "Todos los estados"],
+    ["pendiente", "Pendientes"],
+    ["aprobado", "Aprobados"],
+    ["rechazado", "Rechazados"],
+  ].map(([value, label]) => `<option value="${value}" ${state.evidenceStatus === value ? "selected" : ""}>${label}</option>`).join("");
+  $("#page").innerHTML = `
+    <div class="page-head"><div><h2>Evidencia documental</h2>
+      <p>Registros extraídos automáticamente de papers e informes. La aprobación es humana y deja trazabilidad; el CSV exporta solo lo aprobado.</p></div>
+      <div class="actions">
+        <a class="btn ghost" href="#documentos">Ir a Documentos</a>
+        <button class="btn" id="evExport" type="button">Exportar aprobada (CSV)</button>
+      </div>
+    </div>
+    <div class="banner"><div class="b-ico">i</div><div><b>La extracción es automática y requiere revisión; solo la evidencia aprobada puede usarse. No entrena automáticamente.</b>Un paper crudo no es una fila del modelo: primero se extrae, luego una persona aprueba o rechaza.</div></div>
+    <section class="card">
+      <div class="card-head">
+        <div><h3>Registros de evidencia</h3><div class="sub" id="evCount">Cargando…</div></div>
+        <div class="ev-filters">
+          <label class="ev-field">Estado<select id="evStatus">${statusOptions}</select></label>
+          <label class="ev-field">Territorio<select id="evTerritory">${territoryOptions}</select></label>
+          <button class="btn small" id="evRefresh" type="button">Actualizar</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div id="evList" class="evidence-list"><div class="empty"><b>Cargando…</b>Preparando los registros de evidencia.</div></div>
+        <div class="actions mt"><button class="btn small" id="evMore" type="button" hidden>Ver más</button></div>
+        <p class="note mt">La confianza y la dirección del efecto son estimaciones del modelo y deben revisarse contra el documento. Editar un registro aprobado exige una nueva revisión. La aprobación queda en auditoría.</p>
+      </div>
+    </section>`;
+  $("#evStatus").onchange = (event) => {
+    state.evidenceStatus = event.target.value;
+    loadEvidence({ reset: true });
+  };
+  $("#evTerritory").onchange = (event) => {
+    state.evidenceTerritory = event.target.value;
+    loadEvidence({ reset: true });
+  };
+  $("#evRefresh").onclick = () => loadEvidence({ reset: true });
+  $("#evMore").onclick = () => loadEvidence();
+  $("#evExport").onclick = exportApprovedEvidence;
+  await loadEvidence({ reset: true });
+}
+
+async function exportApprovedEvidence() {
+  try {
+    const blob = await apiBlob("/evidence/export?status=aprobado");
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "evidencia_aprobada.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast("CSV de evidencia aprobada descargado.", "ok");
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+async function loadEvidence({ reset = false } = {}) {
+  const list = $("#evList");
+  if (!list) return;
+  if (reset) {
+    state.evidenceOffset = 0;
+    list.innerHTML = `<div class="empty"><b>Cargando…</b>Preparando los registros de evidencia.</div>`;
+  }
+  const params = new URLSearchParams();
+  if (state.evidenceStatus) params.set("status", state.evidenceStatus);
+  if (state.evidenceTerritory) params.set("territory", state.evidenceTerritory);
+  params.set("limit", "50");
+  params.set("offset", String(state.evidenceOffset));
+  try {
+    const data = await api("/evidence?" + params.toString());
+    state.evidenceCounts = data.counts || state.evidenceCounts;
+    state.evidenceTotal = data.total;
+    state.evidence = reset ? data.items : state.evidence.concat(data.items);
+    state.evidenceOffset = state.evidence.length;
+    renderEvidenceList();
+  } catch (err) {
+    list.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+function renderEvidenceList() {
+  const list = $("#evList");
+  if (!list) return;
+  const counts = state.evidenceCounts || {};
+  $("#evCount").textContent = `${fmtNum(state.evidenceTotal)} registro(s) con este filtro · Total: ${fmtNum(counts.pendiente || 0)} pendientes · ${fmtNum(counts.aprobado || 0)} aprobados · ${fmtNum(counts.rechazado || 0)} rechazados`;
+  const more = $("#evMore");
+  if (more) {
+    const remaining = Math.max(0, state.evidenceTotal - state.evidence.length);
+    more.hidden = remaining === 0;
+    more.textContent = `Ver más (${fmtNum(remaining)} restantes)`;
+  }
+  if (!state.evidence.length) {
+    list.innerHTML = `<div class="empty"><b>No hay evidencia con este filtro.</b>${state.evidenceStatus || state.evidenceTerritory ? "Cambia el estado o el territorio." : "Abre un documento y usa «Extraer evidencia» para crear registros pendientes."}</div>`;
+    return;
+  }
+  list.innerHTML = state.evidence.map(evidenceCard).join("");
+  $$("[data-ev-view]", list).forEach((b) => b.onclick = () => openEvidenceDetail(b.dataset.evView));
+  $$("[data-ev-approve]", list).forEach((b) => b.onclick = () => setEvidenceStatus(b.dataset.evApprove, "aprobado"));
+  $$("[data-ev-reject]", list).forEach((b) => b.onclick = () => setEvidenceStatus(b.dataset.evReject, "rechazado"));
+}
+
+function evidenceCard(item) {
+  const canReview = state.user.role !== "lector";
+  const title = item.key_finding || item.outcome || item.exposure || "Registro sin hallazgo clave";
+  const meta = [
+    item.territory || "Sin territorio",
+    item.year || "Sin año",
+    item.study_type || "Tipo no especificado",
+    evidenceDirectionLabel(item.effect_direction),
+  ].filter(Boolean).map(esc).join(" · ");
+  return `<article class="evidence-card">
+    <div class="evidence-top">
+      <div class="evidence-source">
+        <span class="badge ${evidenceStatusClass(item.status)}">${esc(evidenceStatusLabel(item.status))}</span>
+        <span class="evidence-doc">${esc(item.document_title || "Documento")}${item.document_year ? ` · ${item.document_year}` : ""}</span>
+      </div>
+      <span class="evidence-confidence">Confianza <b>${fmtNum(item.confidence)}</b>/100</span>
+    </div>
+    <h4 class="evidence-title">${esc(title)}</h4>
+    <div class="evidence-meta">${meta}</div>
+    <p class="evidence-effect">${esc(evidenceEffectText(item))}</p>
+    ${item.quote ? `<blockquote class="evidence-quote">“${esc(item.quote)}”</blockquote>` : ""}
+    <div class="evidence-foot">
+      <span class="note">Modelo: ${esc(item.model || "—")}${item.reviewer_name ? ` · Revisó: ${esc(item.reviewer_name)}` : ""}</span>
+      <div class="actions">
+        <button class="btn small" type="button" data-ev-view="${item.id}">Detalle</button>
+        ${canReview && item.status !== "aprobado" ? `<button class="btn small" type="button" data-ev-approve="${item.id}">Aprobar</button>` : ""}
+        ${canReview && item.status !== "rechazado" ? `<button class="btn small danger" type="button" data-ev-reject="${item.id}">Rechazar</button>` : ""}
+      </div>
+    </div>
+  </article>`;
+}
+
+async function setEvidenceStatus(id, status) {
+  if (status === "rechazado" && !confirm("¿Rechazar este registro de evidencia? No se usará como evidencia aprobada.")) return;
+  try {
+    await api(`/evidence/${id}`, { method: "PATCH", body: { status } });
+    toast(status === "aprobado" ? "Evidencia aprobada." : "Evidencia rechazada.", "ok");
+    await loadEvidence({ reset: true });
+    await refreshStats();
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+function openEvidenceDetail(id) {
+  const item = state.evidence.find((row) => String(row.id) === String(id));
+  if (!item) return;
+  const canReview = state.user.role !== "lector";
+  const directionOptions = ["aumenta", "disminuye", "sin_efecto", "mixto", "no_especificado"]
+    .map((value) => `<option value="${value}" ${item.effect_direction === value ? "selected" : ""}>${evidenceDirectionLabel(value)}</option>`)
+    .join("");
+  const statusOptions = ["pendiente", "aprobado", "rechazado"]
+    .map((value) => `<option value="${value}" ${item.status === value ? "selected" : ""}>${evidenceStatusLabel(value)}</option>`)
+    .join("");
+  openModal("Detalle de evidencia", `
+    <div class="mini-list">
+      <div><span>Documento</span><b>${esc(item.document_title || "—")}</b></div>
+      <div><span>Archivo</span><b>${esc(item.document_filename || "—")}</b></div>
+      <div><span>Extraído</span><b>${esc(fmtDate(item.created_at, true))}</b></div>
+      <div><span>Modelo</span><b>${esc(item.model || "—")}</b></div>
+      <div><span>Revisión</span><b>${esc(item.reviewer_name || "Sin revisar")}${item.reviewed_at ? ` · ${esc(fmtDate(item.reviewed_at, true))}` : ""}</b></div>
+    </div>
+    <div class="actions mt"><button class="btn small" id="evDownloadDoc" type="button">Descargar documento</button></div>
+    <form id="evForm" class="evidence-form mt">
+      <fieldset ${canReview ? "" : "disabled"}>
+        <div class="form-grid">
+          <div class="full"><label>Hallazgo clave<textarea name="key_finding" rows="3" maxlength="700">${esc(item.key_finding)}</textarea></label></div>
+          <div class="full"><label>Cita textual<textarea name="quote" rows="2" maxlength="500">${esc(item.quote)}</textarea></label></div>
+          <label>Territorio<input name="territory" value="${esc(item.territory)}" maxlength="120"></label>
+          <label>Año<input name="year" type="number" min="1900" max="2035" value="${item.year == null ? "" : item.year}"></label>
+          <label>Tipo de estudio<input name="study_type" value="${esc(item.study_type)}" maxlength="120"></label>
+          <label>Confianza (0-100)<input name="confidence" type="number" min="0" max="100" value="${item.confidence == null ? 0 : item.confidence}"></label>
+          <label>Exposición<input name="exposure" value="${esc(item.exposure)}" maxlength="400"></label>
+          <label>Desenlace<input name="outcome" value="${esc(item.outcome)}" maxlength="400"></label>
+          <label>Dirección del efecto<select name="effect_direction">${directionOptions}</select></label>
+          <label>Tamaño de efecto<input name="effect_size" type="number" step="any" value="${item.effect_size == null ? "" : item.effect_size}"></label>
+          <label>Unidad<input name="effect_unit" value="${esc(item.effect_unit)}" maxlength="80" placeholder="RR, OR, %, µg/m³…"></label>
+          <label>Población<input name="population" value="${esc(item.population)}" maxlength="300"></label>
+          <label>IC95 inferior<input name="ci_low" type="number" step="any" value="${item.ci_low == null ? "" : item.ci_low}"></label>
+          <label>IC95 superior<input name="ci_high" type="number" step="any" value="${item.ci_high == null ? "" : item.ci_high}"></label>
+          <label>Estado<select name="status">${statusOptions}</select></label>
+          <div class="full"><label>Nota de revisión<textarea name="review_notes" rows="2" maxlength="2000">${esc(item.review_notes)}</textarea></label></div>
+        </div>
+        <p class="note">${canReview ? "Si editas campos de un registro aprobado y mantienes el estado, se devolverá a pendiente para una nueva revisión. La aprobación y el rechazo quedan en auditoría." : "Tu rol es de lectura: puedes consultar la evidencia, pero no aprobarla ni editarla."}</p>
+      </fieldset>
+    </form>`,
+    canReview ? `<button class="btn ghost" type="button" data-close>Cancelar</button><button class="btn primary" id="evSave" type="button">Guardar revisión</button>` : `<button class="btn ghost" type="button" data-close>Cerrar</button>`);
+  $$("[data-close]", $("#modalFoot")).forEach((b) => b.onclick = closeModal);
+  $("#evDownloadDoc").onclick = () => downloadDoc(item.document_id, item.document_filename);
+  if (!canReview) return;
+  $("#evSave").onclick = async () => {
+    const form = $("#evForm");
+    if (!form.reportValidity()) return;
+    const fd = new FormData(form);
+    const numberOrNull = (name) => String(fd.get(name) || "").trim() === "" ? null : Number(fd.get(name));
+    const payload = {
+      territory: String(fd.get("territory") || "").trim(),
+      year: numberOrNull("year"),
+      study_type: String(fd.get("study_type") || "").trim(),
+      exposure: String(fd.get("exposure") || "").trim(),
+      outcome: String(fd.get("outcome") || "").trim(),
+      effect_direction: fd.get("effect_direction"),
+      effect_size: numberOrNull("effect_size"),
+      effect_unit: String(fd.get("effect_unit") || "").trim(),
+      ci_low: numberOrNull("ci_low"),
+      ci_high: numberOrNull("ci_high"),
+      population: String(fd.get("population") || "").trim(),
+      key_finding: String(fd.get("key_finding") || "").trim(),
+      quote: String(fd.get("quote") || "").trim(),
+      confidence: fd.get("confidence") === "" ? 0 : Number(fd.get("confidence")),
+      status: fd.get("status"),
+      review_notes: String(fd.get("review_notes") || "").trim(),
+    };
+    const contentKeys = ["territory", "year", "study_type", "exposure", "outcome", "effect_direction", "effect_size", "effect_unit", "ci_low", "ci_high", "population", "key_finding", "quote", "confidence"];
+    const changed = contentKeys.some((key) => String(payload[key] ?? "") !== String(item[key] ?? ""));
+    if (item.status !== "pendiente" && changed && payload.status === item.status) {
+      payload.status = "pendiente";
+    }
+    try {
+      await api(`/evidence/${item.id}`, { method: "PATCH", body: payload });
+      closeModal();
+      toast(payload.status === "pendiente" && changed ? "Cambios guardados; el registro vuelve a revisión." : "Revisión de evidencia guardada.", "ok");
+      await loadEvidence({ reset: true });
+      await refreshStats();
+    } catch (err) { toast(err.message, "bad"); }
+  };
 }
 
 /* ------------------------------------------------------------------- modelo */
@@ -603,6 +898,9 @@ function trainingPanel(training, active = {}) {
   const r2P = latest?.r2_persistence ?? persistence.r2;
   const r2E = latest?.r2_environmental ?? best.r2;
   const message = latest?.message || "";
+  const evidenceEnabled = Boolean(t.evidence_enabled);
+  const evidenceUsed = Boolean(summary?.evidence_used);
+  const evidenceReason = summary?.evidence_reason || "";
   const activeVersion = active.version || "—";
   const activePromoted = Boolean(active.promoted);
   const latestPromoted = Boolean(latest?.promoted);
@@ -627,7 +925,7 @@ function trainingPanel(training, active = {}) {
       : "";
 
   return `<div class="card mt">
-    <div class="card-head"><div><h3>Reentrenamiento automático</h3><div class="sub">Panel estructurado con validación temporal · no usa papers ni documentos</div></div><span class="badge ${kind}">${label}</span></div>
+    <div class="card-head"><div><h3>Reentrenamiento automático</h3><div class="sub">Panel estructurado con validación temporal · evidencia documental ${evidenceEnabled ? "opcional, solo aprobada" : "deshabilitada"}</div></div><span class="badge ${kind}">${label}</span></div>
     <div class="card-body">
       ${warning}
       <div class="model-active">
@@ -648,6 +946,7 @@ function trainingPanel(training, active = {}) {
         <div><span>Mejor AUC ambiental</span><b>${fmtDec(aucE)}</b></div>
         <div><span>R² persistencia</span><b>${fmtDec(r2P)}</b></div>
         <div><span>Mejor R² ambiental</span><b>${fmtDec(r2E)}</b></div>
+        <div><span>Evidencia documental</span><b>${evidenceEnabled ? (evidenceUsed ? "Usada (solo aprobada)" : "Habilitada, no usada") : "Deshabilitada"}</b></div>
         <div><span>Versión candidata</span><b>${esc(latest?.version || "—")}</b></div>
         <div><span>Promoción</span><b>${latestBadge}</b></div>
         ${latestPromoted && latest?.promoted_at ? `<div><span>Promovido el</span><b>${esc(fmtDate(latest.promoted_at, true))}</b></div>` : ""}
@@ -656,6 +955,7 @@ function trainingPanel(training, active = {}) {
         ${canRun ? `<button class="btn primary" id="trainModel" type="button" ${disabled ? "disabled" : ""}>${buttonText}</button>` : ""}
         <span class="note">${running ? "La corrida puede tardar unos minutos. Esta página se actualiza sola." : "Entrena con el panel mensual versionado y evalúa el candidato con guardrails."}</span>
       </div>
+      ${evidenceEnabled ? `<p class="note mt"><b>Evidencia en esta corrida:</b> ${esc(evidenceReason || "sin detalle")} Solo se usa evidencia con estado aprobado y cobertura mínima de 20 registros y 10 territorios; si no se cumple, la corrida continúa sin el feature.</p>` : ""}
       <p class="note mt"><b>Importante:</b> la promoción automática solo actualiza la ficha activa del backend y de esta PWA; el dashboard estático y el índice público no se regeneran solos. El modelo ambiental sigue sin superar a la persistencia y no se usa como alerta. Para promocionar, el candidato no debe degradar AUC/F1/R² de persistencia y debe mejorar el mejor AUC ambiental por más de 0,005.</p>
     </div>
   </div>`;
@@ -701,7 +1001,7 @@ async function renderModelo() {
   const activePromoted = Boolean(data.promoted ?? s.promoted);
   const activePromotedAt = data.promoted_at ?? s.promoted_at;
   const activePromotionReason = data.promotion_reason ?? s.promotion_reason;
-  let html = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Evaluación activa y reentrenamiento automático con datos estructurados, no con papers.</p></div><span class="badge ${data.available ? "ok" : "warn"}">${data.available ? "Disponible" : "Pendiente"}</span></div>`;
+  let html = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Evaluación activa y reentrenamiento automático con datos estructurados. La evidencia documental es opcional, solo se usa si está aprobada y cumple los umbrales.</p></div><span class="badge ${data.available ? "ok" : "warn"}">${data.available ? "Disponible" : "Pendiente"}</span></div>`;
   if (!data.available) {
     html += `<div class="banner warn"><div class="b-ico">!</div><div><b>Sin resumen del modelo activo.</b>${esc(data.message || "El servidor no encuentra el archivo de evaluación.")}</div></div>`;
   }

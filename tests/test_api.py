@@ -27,6 +27,7 @@ def client(tmp_path: Path):
         admin_name="Admin de prueba",
         model_fast=True,
         model_autotrain=False,
+        model_evidence=False,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:
@@ -291,6 +292,10 @@ def test_model_training_creates_candidate(client: TestClient):
     assert latest["summary"]["best_environmental"]["classification_model"] in {
         "Logística ambiental", "Random Forest ambiental", "Gradient Boosting ambiental"
     }
+    # Por defecto la evidencia documental está apagada y la corrida lo declara.
+    assert latest["summary"]["evidence_used"] is False
+    assert "OBS_MODEL_EVIDENCE=0" in latest["summary"]["evidence_reason"]
+    assert latest["summary"]["evidence"]["used"] is False
     assert isinstance(latest["promoted"], bool)
     assert "promoted_at" in latest
     assert latest["promotion_reason"]

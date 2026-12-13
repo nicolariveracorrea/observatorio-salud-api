@@ -2,9 +2,10 @@
 
 FastAPI + SQLite, sin ORM. Los datos y los documentos se centralizan aquí. El
 reentrenamiento automático usa el panel estructurado y produce versiones
-candidatas. Una promoción automática con guardrails puede actualizar la ficha
-activa del backend y la PWA, pero nunca el dashboard estático ni el índice:
-esos solo cambian cuando se ejecuta su generador de forma deliberada.
+candidatas; opcionalmente puede añadir un feature de evidencia aprobada por
+revisión humana. Una promoción automática con guardrails puede actualizar la
+ficha activa del backend y la PWA, pero nunca el dashboard estático ni el
+índice: esos solo cambian cuando se ejecuta su generador de forma deliberada.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -23,9 +25,9 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .bot import (
     FINDING_STATUSES,
@@ -41,6 +43,21 @@ from .bot import (
 )
 from .config import Settings
 from .db import db, init_db, now_iso, seed_admin
+from .evidence import (
+    EFFECT_DIRECTIONS,
+    EVIDENCE_STATUSES,
+    EvidenceError,
+    EvidenceModelError,
+    EvidenceUnavailableError,
+    counts as evidence_counts,
+    export_csv as evidence_csv,
+    extract_document_evidence as run_evidence_extraction,
+    get_record as get_evidence_record,
+    list_records as list_evidence_records,
+    normalize_territory as normalize_evidence_territory,
+    save_extraction as save_evidence_extraction,
+    update_record as update_evidence_record,
+)
 from .ingest import DEPARTMENTS, DEPT_BY_CODE, INDICATORS, parse_upload, resolve_department
 from .security import (
     ROLE_RANK,
@@ -97,6 +114,29 @@ class UserPatchIn(BaseModel):
 
 class BotFindingPatchIn(BaseModel):
     status: str
+
+
+class EvidencePatchIn(BaseModel):
+    """Cambios de revisión. Solo se aplican los campos enviados."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str | None = None
+    territory: str | None = None
+    year: int | None = None
+    study_type: str | None = None
+    exposure: str | None = None
+    outcome: str | None = None
+    effect_direction: str | None = None
+    effect_size: float | None = None
+    effect_unit: str | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    population: str | None = None
+    key_finding: str | None = None
+    quote: str | None = None
+    confidence: int | None = None
+    review_notes: str | None = None
 
 
 def _now() -> str:
@@ -233,6 +273,10 @@ def _document_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "uploader_name": data.get("uploader_name", ""),
         "created_at": data["created_at"],
     }
+
+
+def _evidence_text(value: str | None, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
 
 
 def _summary_source(path: Path, settings: Settings) -> str:
@@ -506,6 +550,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "users": conn.execute("SELECT COUNT(*) AS n FROM users WHERE active = 1").fetchone()["n"],
                 "errors": conn.execute("SELECT COUNT(*) AS n FROM dataset_errors").fetchone()["n"],
             }
+            evidence = evidence_counts(settings)
+            counts["evidence_pending"] = evidence["pendiente"]
+            counts["evidence_approved"] = evidence["aprobado"]
             last_dataset = conn.execute(
                 """SELECT d.*, u.name AS uploader_name FROM datasets d
                    LEFT JOIN users u ON u.id = d.uploaded_by
@@ -900,6 +947,204 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         delete_stored(settings, row["storage_name"])
         return {"message": "Documento eliminado."}
 
+    # -------------------------------------------------------------- evidencia
+    @app.post("/api/documents/{document_id}/extract-evidence")
+    async def extract_evidence(
+        document_id: str,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        with db(settings) as conn:
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Documento no encontrado.")
+        document = dict(row)
+        try:
+            result = await run_evidence_extraction(settings, document)
+        except EvidenceError as exc:  # noqa: BLE001 - error controlado del pipeline
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "evidence.extract",
+                    "documento",
+                    document_id,
+                    f"error: {str(exc)[:300]} · {document['filename']}",
+                    _client_ip(request),
+                )
+            if isinstance(exc, EvidenceUnavailableError):
+                status_code = 503
+            elif isinstance(exc, EvidenceModelError):
+                status_code = 502
+            else:
+                status_code = 422
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+        created, replaced = save_evidence_extraction(settings, document_id, result)
+        if created:
+            message = (
+                f"{created} registro(s) pendiente(s) de revisión. "
+                "La extracción es automática; solo la evidencia aprobada puede usarse."
+            )
+        else:
+            message = (
+                "El modelo no encontró evidencia estructurada en este documento. "
+                "No se guardaron registros de relleno."
+            )
+        with db(settings) as conn:
+            _audit(
+                conn,
+                user["id"],
+                "evidence.extract",
+                "documento",
+                document_id,
+                f"{created} pendiente(s), {replaced} pendiente(s) reemplazado(s) · "
+                f"modelo {result.model or '—'} · {document['filename']}",
+                _client_ip(request),
+            )
+        return {
+            "document_id": document_id,
+            "created": created,
+            "replaced_pending": replaced,
+            "model": result.model,
+            "status": "pendiente" if created else "sin_registros",
+            "message": message,
+            "warnings": list(result.warnings),
+            "extracted_chars": result.extracted_chars,
+            "pages": result.pages,
+            "truncated": result.truncated,
+        }
+
+    @app.get("/api/evidence")
+    def list_evidence(
+        request: Request,
+        authorization: str | None = Header(None),
+        status: str = Query("", max_length=20),
+        territory: str = Query("", max_length=120),
+        document_id: str = Query("", max_length=80),
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        if status and status not in EVIDENCE_STATUSES:
+            raise HTTPException(status_code=422, detail="Estado de evidencia no válido.")
+        territory_value = ""
+        if territory.strip():
+            territory_value = normalize_evidence_territory(territory)
+        return list_evidence_records(
+            settings,
+            status=status,
+            territory=territory_value,
+            document_id=document_id,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/evidence/export")
+    def export_evidence(
+        request: Request,
+        authorization: str | None = Header(None),
+        status: str = Query("aprobado", max_length=20),
+    ):
+        _current_user(request, authorization)
+        if status not in EVIDENCE_STATUSES:
+            raise HTTPException(status_code=422, detail="Estado de evidencia no válido.")
+        content = evidence_csv(settings, status)
+        return Response(
+            content=content,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="evidencia_{status}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.patch("/api/evidence/{evidence_id}")
+    def review_evidence(
+        evidence_id: int,
+        payload: EvidencePatchIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        current = get_evidence_record(settings, evidence_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="Registro de evidencia no encontrado.")
+
+        fields = payload.model_fields_set
+        changes: dict[str, Any] = {}
+        if "status" in fields:
+            if payload.status not in EVIDENCE_STATUSES:
+                raise HTTPException(status_code=422, detail="Estado de evidencia no válido.")
+            changes["status"] = payload.status
+        if "territory" in fields:
+            raw = _evidence_text(payload.territory, 120)
+            changes["territory"] = normalize_evidence_territory(raw) if raw else ""
+        if "year" in fields:
+            if payload.year is not None and not 1900 <= payload.year <= 2035:
+                raise HTTPException(status_code=422, detail="El año debe estar entre 1900 y 2035.")
+            changes["year"] = payload.year
+        for field, limit in {
+            "study_type": 120,
+            "exposure": 400,
+            "outcome": 400,
+            "effect_unit": 80,
+            "population": 300,
+            "key_finding": 700,
+            "quote": 500,
+            "review_notes": 2000,
+        }.items():
+            if field in fields:
+                changes[field] = _evidence_text(getattr(payload, field), limit)
+        if "effect_direction" in fields:
+            direction = payload.effect_direction or "no_especificado"
+            if direction not in EFFECT_DIRECTIONS:
+                raise HTTPException(status_code=422, detail="Dirección del efecto no válida.")
+            changes["effect_direction"] = direction
+        for field in ("effect_size", "ci_low", "ci_high"):
+            if field in fields:
+                value = getattr(payload, field)
+                if value is not None and not math.isfinite(value):
+                    raise HTTPException(status_code=422, detail="El valor numérico no es válido.")
+                changes[field] = value
+        if "confidence" in fields:
+            value = payload.confidence
+            if value is None:
+                value = 0
+            if not 0 <= value <= 100:
+                raise HTTPException(status_code=422, detail="La confianza debe estar entre 0 y 100.")
+            changes["confidence"] = value
+
+        merged_low = changes.get("ci_low", current["ci_low"])
+        merged_high = changes.get("ci_high", current["ci_high"])
+        if merged_low is not None and merged_high is not None and merged_low > merged_high:
+            raise HTTPException(
+                status_code=422,
+                detail="El límite inferior del IC95 no puede superar al superior.",
+            )
+
+        updated = update_evidence_record(settings, evidence_id, changes, user["id"])
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Registro de evidencia no encontrado.")
+        detail = (
+            f"{current['status']}→{updated['status']} · "
+            + (", ".join(sorted(changes)) or "sin cambios")
+        )
+        with db(settings) as conn:
+            _audit(
+                conn,
+                user["id"],
+                "evidence.review",
+                "evidencia",
+                str(evidence_id),
+                detail,
+                _client_ip(request),
+            )
+        return updated
+
     # ------------------------------------------------------------------ model
     @app.get("/api/model/status")
     def model_status(request: Request, authorization: str | None = Header(None)):
@@ -910,6 +1155,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             **training_available(),
             "autotrain": bool(settings.model_autotrain),
             "autopromote": bool(settings.model_autopromote),
+            "evidence_enabled": bool(settings.model_evidence),
             "interval_hours": settings.model_interval_hours,
             "running": manager.running,
             "run_id": manager.run_id,

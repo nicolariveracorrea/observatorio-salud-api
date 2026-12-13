@@ -1,8 +1,10 @@
 """Reentrenamiento automático con el panel estructurado validado.
 
 Reglas de honestidad:
-  - Solo usa datos numéricos del panel (mortalidad, ambiente, pobreza y agua).
-  - No usa papers, noticias ni documentos: esos son evidencia para revisión.
+  - La base es el panel numérico (mortalidad, ambiente, pobreza y agua).
+  - No usa papers crudos, noticias ni documentos sin revisar. Si
+    ``OBS_MODEL_EVIDENCE=1``, solo añade ``evidence_score`` desde registros
+    aprobados y con cobertura suficiente; si no, lo omite y lo declara.
   - Cada corrida es un candidato versionado. Si cumple guardrails explícitos,
     la ficha activa del backend y de la PWA se actualiza automáticamente; el
     dashboard estático y el índice público no se regeneran solos.
@@ -16,13 +18,14 @@ import json
 import logging
 import uuid
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .db import db, now_iso
+from .db import db, init_db, now_iso
+from .ingest import resolve_department
 
 log = logging.getLogger("observatorio.training")
 
@@ -39,6 +42,12 @@ PROMOTION_AUC_TOLERANCE = 0.005
 PROMOTION_R2_TOLERANCE = 0.01
 PROMOTION_F1_TOLERANCE = 0.01
 PROMOTION_ENV_AUC_MIN_GAIN = 0.005
+
+# Umbrales mínimos para usar evidencia documental aprobada. No se rebajan
+# automáticamente: si no se alcanzan, la corrida sigue sin ese feature.
+EVIDENCE_MIN_RECORDS = 20
+EVIDENCE_MIN_TERRITORIES = 10
+DIRECTION_WEIGHT = {"aumenta": 1.0, "disminuye": -1.0, "sin_efecto": 0.0}
 
 try:  # Dependencias pesadas: el backend debe seguir arrancando sin ellas.
     import joblib
@@ -114,6 +123,196 @@ def _fmt_metric(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{float(value):.3f}".replace(".", ",")
+
+
+@dataclass(frozen=True)
+class EvidenceFeature:
+    """Resultado explícito de intentar construir el feature de evidencia."""
+
+    enabled: bool
+    used: bool
+    reason: str
+    scores: dict[tuple[int, int], float]
+    available: frozenset[tuple[int, int]]
+    approved_records: int = 0
+    territories: int = 0
+    directional_records: int = 0
+    unresolved_territories: int = 0
+    records_without_year: int = 0
+    low_confidence_records: int = 0
+
+
+def build_evidence_feature(settings: Settings) -> EvidenceFeature:
+    """Construye ``evidence_score`` solo con evidencia aprobada.
+
+    Fórmula por celda territorio-año:
+
+        evidence_score = Σ(w_i · d_i) / Σ(w_i)
+
+    donde ``w_i = confianza_i / 100`` (0-1) y ``d_i`` es +1 para "aumenta",
+    -1 para "disminuye" y 0 para "sin_efecto". Solo cuentan registros con
+    estado ``aprobado``, territorio peruano resoluble y año. Los registros
+    "mixto"/"no_especificado", sin año, sin territorio resoluble o con
+    confianza 0 no aportan al puntaje ni a la cobertura de territorios; se
+    informan en el resumen. No se
+    imputa dirección ni se inventan observaciones: las celdas sin evidencia
+    quedan marcadas con ``evidence_available = 0`` y el valor neutro 0,0 de
+    la escala (nunca un valor observado simulado).
+    """
+    if not settings.model_evidence:
+        return EvidenceFeature(
+            enabled=False,
+            used=False,
+            reason=(
+                "OBS_MODEL_EVIDENCE=0: la corrida no usa evidencia documental. "
+                "El panel estructurado sigue siendo la única entrada."
+            ),
+            scores={},
+            available=frozenset(),
+        )
+
+    init_db(settings)
+    with db(settings) as conn:
+        rows = conn.execute(
+            """SELECT territory, year, effect_direction, confidence
+               FROM evidence_records WHERE status = 'aprobado'"""
+        ).fetchall()
+
+    approved = len(rows)
+    territories: set[str] = set()
+    unresolved = 0
+    without_year = 0
+    low_confidence = 0
+    directional = 0
+    weighted_sum: dict[tuple[int, int], float] = {}
+    weight_total: dict[tuple[int, int], float] = {}
+    for row in rows:
+        code = resolve_department(row["territory"])
+        if not code:
+            unresolved += 1
+            continue
+        if row["year"] is None:
+            without_year += 1
+            continue
+        direction = DIRECTION_WEIGHT.get(str(row["effect_direction"]))
+        if direction is None:
+            continue
+        weight = max(0, min(100, int(row["confidence"] or 0))) / 100.0
+        if weight <= 0:
+            low_confidence += 1
+            continue
+        # Cobertura efectiva: solo territorios con un registro utilizable.
+        territories.add(code)
+        key = (int(code), int(row["year"]))
+        weighted_sum[key] = weighted_sum.get(key, 0.0) + weight * direction
+        weight_total[key] = weight_total.get(key, 0.0) + weight
+        directional += 1
+
+    if approved < EVIDENCE_MIN_RECORDS:
+        return EvidenceFeature(
+            enabled=True,
+            used=False,
+            reason=(
+                f"Evidencia insuficiente: {approved} registro(s) aprobado(s); "
+                f"se requieren al menos {EVIDENCE_MIN_RECORDS}."
+            ),
+            scores={},
+            available=frozenset(),
+            approved_records=approved,
+            territories=len(territories),
+            directional_records=directional,
+            unresolved_territories=unresolved,
+            records_without_year=without_year,
+            low_confidence_records=low_confidence,
+        )
+    if len(territories) < EVIDENCE_MIN_TERRITORIES:
+        return EvidenceFeature(
+            enabled=True,
+            used=False,
+            reason=(
+                f"Cobertura insuficiente: {len(territories)} territorio(s) con evidencia "
+                f"aprobada; se requieren al menos {EVIDENCE_MIN_TERRITORIES}."
+            ),
+            scores={},
+            available=frozenset(),
+            approved_records=approved,
+            territories=len(territories),
+            directional_records=directional,
+            unresolved_territories=unresolved,
+            records_without_year=without_year,
+            low_confidence_records=low_confidence,
+        )
+    if not weight_total:
+        return EvidenceFeature(
+            enabled=True,
+            used=False,
+            reason=(
+                "No hay registros aprobados con territorio, año, dirección y "
+                "confianza mayores que cero para calcular evidence_score."
+            ),
+            scores={},
+            available=frozenset(),
+            approved_records=approved,
+            territories=len(territories),
+            directional_records=directional,
+            unresolved_territories=unresolved,
+            records_without_year=without_year,
+            low_confidence_records=low_confidence,
+        )
+
+    scores = {
+        key: round(weighted_sum[key] / total, 6)
+        for key, total in weight_total.items()
+        if total > 0
+    }
+    return EvidenceFeature(
+        enabled=True,
+        used=True,
+        reason=(
+            f"Evidencia aprobada utilizada: {approved} registro(s), "
+            f"{len(territories)} territorio(s), {len(scores)} celda(s) territorio-año."
+        ),
+        scores=scores,
+        available=frozenset(scores),
+        approved_records=approved,
+        territories=len(territories),
+        directional_records=directional,
+        unresolved_territories=unresolved,
+        records_without_year=without_year,
+        low_confidence_records=low_confidence,
+    )
+
+
+def evidence_summary(feature: EvidenceFeature) -> dict[str, Any]:
+    """Bloque auditable que se guarda en ``summary_json`` de cada corrida."""
+    return {
+        "enabled": feature.enabled,
+        "used": feature.used,
+        "reason": feature.reason,
+        "approved_records": feature.approved_records,
+        "territories": feature.territories,
+        "directional_records": feature.directional_records,
+        "unresolved_territories": feature.unresolved_territories,
+        "records_without_year": feature.records_without_year,
+        "low_confidence_records": feature.low_confidence_records,
+        "cells": len(feature.scores),
+        "features": ["evidence_score", "evidence_available"] if feature.used else [],
+        "source": "evidence_records.status='aprobado'",
+        "thresholds": {
+            "min_records": EVIDENCE_MIN_RECORDS,
+            "min_territories": EVIDENCE_MIN_TERRITORIES,
+        },
+        "formula": (
+            "evidence_score = Σ(confianza_i/100 × dirección_i) / Σ(confianza_i/100); "
+            "aumenta=+1, disminuye=-1, sin_efecto=0. Solo evidencia aprobada con "
+            "territorio peruano y año."
+        ),
+        "missing_policy": (
+            "Las celdas territorio-año sin evidencia se codifican con 0,0 (punto neutro "
+            "declarado de la escala) y evidence_available=0. No se infiere dirección ni "
+            "se imputa un valor observado."
+        ),
+    }
 
 
 def summary_metrics(summary: dict[str, Any] | None) -> dict[str, float | None]:
@@ -592,6 +791,32 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
 
     panel_sha = _sha256_file(PANEL_PATH)
     df = _prepare_panel()
+    evidence = build_evidence_feature(settings)
+    ubigeos = [int(value) for value in df["UBIGEO"].tolist()]
+    years = [int(value) for value in df["Anio"].tolist()]
+    panel_keys = set(zip(ubigeos, years))
+    if evidence.used and not (evidence.available & panel_keys):
+        evidence = replace(
+            evidence,
+            used=False,
+            scores={},
+            available=frozenset(),
+            reason=(
+                "La evidencia aprobada no coincide con ninguna celda territorio-año "
+                "del panel; se omite el feature en esta corrida."
+            ),
+        )
+    evidence_features: list[str] = []
+    if evidence.used:
+        df["evidence_score"] = [
+            evidence.scores.get((ubigeo, year), 0.0)
+            for ubigeo, year in zip(ubigeos, years)
+        ]
+        df["evidence_available"] = [
+            1 if (ubigeo, year) in evidence.available else 0
+            for ubigeo, year in zip(ubigeos, years)
+        ]
+        evidence_features = ["evidence_score", "evidence_available"]
     env_features = [
         "pm25_lag1",
         "precip_lag1",
@@ -600,6 +825,7 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
         "water_prev_year",
         "mes_sin",
         "mes_cos",
+        *evidence_features,
     ]
     all_features = env_features + ["mort_lag1"]
     cohort = df.dropna(subset=["Mortalidad_tasa_10000"] + all_features).copy()
@@ -721,6 +947,9 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
             "en los 25 departamentos?"
         ),
         "target": "Mortalidad_tasa_10000",
+        "evidence_used": bool(evidence.used),
+        "evidence_reason": evidence.reason,
+        "evidence": evidence_summary(evidence),
         "train_period": f"2017-{TRAIN_END}",
         "test_period": "2021-01 a 2022-12",
         "n_train": int(len(train)),
@@ -746,10 +975,17 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
         "regression": regression_rows,
         "classification": classification_rows,
         "note": (
-            "Corrida automática sobre el panel estructurado versionado. No usa papers ni "
-            "documentos. La promoción automática solo actualiza la ficha activa del "
-            "backend y la PWA si se cumplen los guardrails; el dashboard estático y el "
-            "índice público no se regeneran solos."
+            "Corrida automática sobre el panel estructurado versionado. "
+            + (
+                "Incluye evidence_score y evidence_available construidos únicamente con "
+                "evidencia documental aprobada por revisión humana; no usa papers crudos "
+                "ni documentos sin aprobar. "
+                if evidence.used
+                else f"No usa evidencia documental en esta corrida: {evidence.reason} "
+            )
+            + "La promoción automática solo actualiza la ficha activa del backend y la "
+            "PWA si se cumplen los guardrails; el dashboard estático y el índice público "
+            "no se regeneran solos."
         ),
         "artifact": artifact_path.name,
     }

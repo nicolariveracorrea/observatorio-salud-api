@@ -43,3 +43,7 @@ services:
         value: "24"
       - key: OBS_MODEL_FAST
         value: "0"
+      # Los papers crudos no entrenan. Solo la evidencia aprobada con cobertura
+      # suficiente se usa si esta opción está en 1.
+      - key: OBS_MODEL_EVIDENCE
+        value: "0"

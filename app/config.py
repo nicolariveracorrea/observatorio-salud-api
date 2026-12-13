@@ -135,6 +135,9 @@ class Settings:
     model_autopromote: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_AUTOPROMOTE", True))
     model_interval_hours: int = field(default_factory=lambda: _env_int("OBS_MODEL_INTERVAL_HOURS", 24))
     model_fast: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_FAST", False))
+    # La evidencia documental solo entra al modelo si está aprobada por una
+    # persona y cumple los umbrales de cobertura de training.py.
+    model_evidence: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_EVIDENCE", False))
     model_artifact_dir: Path | None = None
     model_active_summary_path: Path | None = None
 
