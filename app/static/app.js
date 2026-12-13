@@ -787,7 +787,7 @@ function renderRadarStatus(status, counts) {
     ? `${fmtNum(last.found)} encontrados · ${fmtNum(last.new_count)} nuevos · ${fmtNum(last.errors_count)} errores`
     : "La primera búsqueda se lanzará automáticamente.";
   const nextText = status.next_run ? fmtDate(status.next_run, true) : "Sin programación automática";
-  const intervalMins = Number(status.interval_minutes ?? Math.round((status.interval_hours || 5) * 60));
+  const intervalMins = Number(status.interval_minutes ?? Math.round((status.interval_hours || 1) * 60));
   const intervalText = intervalMins >= 60 && intervalMins % 60 === 0
     ? `${intervalMins / 60} h`
     : `${intervalMins} min`;

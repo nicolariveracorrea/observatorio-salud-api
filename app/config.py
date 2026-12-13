@@ -175,8 +175,8 @@ class Settings:
             if self.bot_interval_hours is not None:
                 self.bot_interval_minutes = max(5, int(self.bot_interval_hours) * 60)
             else:
-                # Valor por defecto del radar: cada 5 minutos.
-                self.bot_interval_minutes = 5
+                # Valor por defecto del radar: cada 60 minutos.
+                self.bot_interval_minutes = 60
         else:
             self.bot_interval_minutes = max(5, int(self.bot_interval_minutes))
         self.bot_interval_hours = self.bot_interval_minutes / 60

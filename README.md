@@ -196,7 +196,8 @@ Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estric
 
 ### Autonomía y persistencia
 
-- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 30 segundos y ejecuta cuando pasó el intervalo configurado (5 minutos por defecto).\n- **5 minutos es un modo de demostración muy exigente:** puede agotar cuotas de PubMed, Google News o NVIDIA y mantener el bot casi siempre ocupado. Para uso continuo se recomienda 30–60 minutos o más; el intervalo mínimo permitido es 5 minutos.
+- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 30 segundos y ejecuta cuando pasó el intervalo configurado (60 minutos, 1 hora, por defecto).
+- **1 hora es un intervalo prudente para uso continuo.** Si se baja a 5 minutos, el bot puede agotar cuotas de PubMed, Google News o NVIDIA y mantenerse casi siempre ocupado; el intervalo mínimo permitido es 5 minutos.
 - Cada hallazgo nuevo se guarda automáticamente como documento Markdown en **Documentos** (autor `Radar del bot · PubMed/Google News`), sin pulsar Guardar. El volcado es idempotente por SHA-256: no duplica documentos. Si falla, el hallazgo queda `nuevo` y el run continúa.
 - Al iniciar el servicio se vuelcan a Documentos los hallazgos que hayan quedado pendientes.
 - La tarea se cancela al apagar el servicio. Las ejecuciones que quedan colgadas por un reinicio se marcan como error.
