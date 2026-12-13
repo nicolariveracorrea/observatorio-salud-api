@@ -28,7 +28,7 @@ services:
         value: minimaxai/minimax-m3.1-flash
       - key: OBS_BOT_ENABLED
         value: "1"
-      - key: OBS_BOT_INTERVAL_HOURS
+      - key: OBS_BOT_INTERVAL_MINUTES
         value: "5"
       - key: OBS_BOT_MAX_ITEMS
         value: "8"

@@ -35,7 +35,7 @@ def settings(tmp_path: Path) -> Settings:
         nvidia_model="test/modelo",
         nvidia_fallback_model="test/respaldo",
         bot_max_items=8,
-        bot_interval_hours=5,
+        bot_interval_minutes=5,
     )
 
 
@@ -168,7 +168,8 @@ def test_bot_status_list_patch_and_permissions(
     assert status_body["enabled"] is True
     assert status_body["model"] == "test/modelo"
     assert status_body["running"] is False
-    assert status_body["interval_hours"] == 5
+    assert status_body["interval_minutes"] == 5
+    assert status_body["interval_hours"] == pytest.approx(5 / 60, abs=0.001)
     assert status_body["counts"]["guardado"] == 2
     assert status_body["last_run"]["status"] == "ok"
 

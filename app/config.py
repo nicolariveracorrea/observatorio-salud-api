@@ -41,6 +41,16 @@ def _env_optional_bool(name: str) -> bool | None:
     return raw.strip().lower() in {"1", "true", "yes", "si", "sí", "on"}
 
 
+def _env_optional_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def _env_path(name: str, default: Path) -> Path:
     raw = os.getenv(name)
     return Path(raw).expanduser().resolve() if raw else default
@@ -111,7 +121,14 @@ class Settings:
         or "mistralai/mistral-large-4-1t-a52b"
     )
     bot_enabled: bool | None = field(default_factory=lambda: _env_optional_bool("OBS_BOT_ENABLED"))
-    bot_interval_hours: int = field(default_factory=lambda: _env_int("OBS_BOT_INTERVAL_HOURS", 5))
+    # Intervalo del radar. Se prefiere OBS_BOT_INTERVAL_MINUTES; se conserva
+    # OBS_BOT_INTERVAL_HOURS solo por compatibilidad con instalaciones viejas.
+    bot_interval_minutes: int | None = field(
+        default_factory=lambda: _env_optional_int("OBS_BOT_INTERVAL_MINUTES")
+    )
+    bot_interval_hours: float | None = field(
+        default_factory=lambda: _env_optional_int("OBS_BOT_INTERVAL_HOURS")
+    )
     bot_max_items: int = field(default_factory=lambda: _env_int("OBS_BOT_MAX_ITEMS", 8))
     bot_autorun: bool = field(default_factory=lambda: _env_bool("OBS_BOT_AUTORUN", True))
     model_autotrain: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_AUTOTRAIN", True))
@@ -154,7 +171,15 @@ class Settings:
             self.bot_enabled = self.env != "test" and bool(self.nvidia_api_key)
         else:
             self.bot_enabled = bool(self.bot_enabled)
-        self.bot_interval_hours = max(1, int(self.bot_interval_hours))
+        if self.bot_interval_minutes is None:
+            if self.bot_interval_hours is not None:
+                self.bot_interval_minutes = max(5, int(self.bot_interval_hours) * 60)
+            else:
+                # Valor por defecto del radar: cada 5 minutos.
+                self.bot_interval_minutes = 5
+        else:
+            self.bot_interval_minutes = max(5, int(self.bot_interval_minutes))
+        self.bot_interval_hours = self.bot_interval_minutes / 60
         self.bot_max_items = max(1, min(int(self.bot_max_items), 30))
 
     def ensure_dirs(self) -> None:

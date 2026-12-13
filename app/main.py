@@ -917,7 +917,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return {
             "enabled": bool(settings.bot_enabled),
             "model": settings.nvidia_model,
-            "interval_hours": settings.bot_interval_hours,
+            "interval_minutes": settings.bot_interval_minutes,
+            "interval_hours": round(settings.bot_interval_minutes / 60, 3),
             "autorun": settings.bot_autorun,
             "max_items": settings.bot_max_items,
             "running": manager.running,

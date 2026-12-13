@@ -196,7 +196,7 @@ Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estric
 
 ### Autonomía y persistencia
 
-- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 5 minutos y ejecuta cuando pasaron las horas configuradas (5 por defecto).
+- Al arrancar, si el bot está activo, una tarea `asyncio` espera unos 20 segundos y luego comprueba si toca ejecutar. Repite la comprobación cada 30 segundos y ejecuta cuando pasó el intervalo configurado (5 minutos por defecto).\n- **5 minutos es un modo de demostración muy exigente:** puede agotar cuotas de PubMed, Google News o NVIDIA y mantener el bot casi siempre ocupado. Para uso continuo se recomienda 30–60 minutos o más; el intervalo mínimo permitido es 5 minutos.
 - Cada hallazgo nuevo se guarda automáticamente como documento Markdown en **Documentos** (autor `Radar del bot · PubMed/Google News`), sin pulsar Guardar. El volcado es idempotente por SHA-256: no duplica documentos. Si falla, el hallazgo queda `nuevo` y el run continúa.
 - Al iniciar el servicio se vuelcan a Documentos los hallazgos que hayan quedado pendientes.
 - La tarea se cancela al apagar el servicio. Las ejecuciones que quedan colgadas por un reinicio se marcan como error.
@@ -211,7 +211,7 @@ Cada resultado se envía al modelo de NVIDIA configurado. Se pide un JSON estric
 | `OBS_NVIDIA_MODEL` | Modelo primario (por defecto `minimaxai/minimax-m3.1-flash`). |
 | `OBS_NVIDIA_FALLBACK_MODEL` | Modelo de respaldo (por defecto `mistralai/mistral-large-4-1t-a52b`). |
 | `OBS_BOT_ENABLED` | `1`/`0`. Por defecto se activa si hay clave; en tests queda apagado. |
-| `OBS_BOT_INTERVAL_HOURS` | Intervalo entre búsquedas automáticas (5 por defecto). |
+| `OBS_BOT_INTERVAL_MINUTES` | Intervalo entre búsquedas automáticas, mínimo 5 (5 por defecto). `OBS_BOT_INTERVAL_HOURS` se acepta solo por compatibilidad. |
 | `OBS_BOT_MAX_ITEMS` | Máximo de hallazgos nuevos resumidos por ejecución (8 por defecto). |
 | `OBS_BOT_AUTORUN` | `1`/`0`. Permite desactivar solo la ejecución automática y conservar el botón manual. |
 

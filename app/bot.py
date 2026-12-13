@@ -33,7 +33,7 @@ log = logging.getLogger("observatorio.bot")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 USER_AGENT = "ObservatorioSaludTerritorial/1.0 (+bot de evidencia; uso academico)"
 AUTORUN_INITIAL_DELAY = 20
-AUTORUN_CHECK_SECONDS = 300
+AUTORUN_CHECK_SECONDS = 30
 
 PUBMED_QUERIES: tuple[str, ...] = (
     "(PM2.5 OR air pollution) AND (mortality OR cardiovascular) AND Peru",
@@ -1084,11 +1084,11 @@ class BotManager:
         if last and last.get("started_at"):
             try:
                 base = datetime.fromisoformat(str(last["started_at"]).replace("Z", "+00:00"))
-                candidate = base + timedelta(hours=self.settings.bot_interval_hours)
+                candidate = base + timedelta(minutes=self.settings.bot_interval_minutes)
             except ValueError:
                 candidate = now
         if candidate <= now:
-            candidate = now + timedelta(minutes=AUTORUN_CHECK_SECONDS // 60)
+            candidate = now + timedelta(seconds=AUTORUN_CHECK_SECONDS)
         return candidate.replace(microsecond=0).isoformat()
 
     def _due(self) -> bool:
@@ -1100,7 +1100,7 @@ class BotManager:
         except ValueError:
             return True
         return datetime.now(timezone.utc) - started >= timedelta(
-            hours=self.settings.bot_interval_hours
+            minutes=self.settings.bot_interval_minutes
         )
 
     def start_autorun(self) -> None:

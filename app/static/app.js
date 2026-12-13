@@ -787,6 +787,10 @@ function renderRadarStatus(status, counts) {
     ? `${fmtNum(last.found)} encontrados · ${fmtNum(last.new_count)} nuevos · ${fmtNum(last.errors_count)} errores`
     : "La primera búsqueda se lanzará automáticamente.";
   const nextText = status.next_run ? fmtDate(status.next_run, true) : "Sin programación automática";
+  const intervalMins = Number(status.interval_minutes ?? Math.round((status.interval_hours || 5) * 60));
+  const intervalText = intervalMins >= 60 && intervalMins % 60 === 0
+    ? `${intervalMins / 60} h`
+    : `${intervalMins} min`;
   const message = last && last.message ? `<p class="note mt">${esc(last.message)}</p>` : "";
   const disabledNote = enabled
     ? ""
@@ -795,7 +799,7 @@ function renderRadarStatus(status, counts) {
     <section class="card radar-status">
       <div class="card-head">
         <div><h3>Búsqueda autónoma de evidencia</h3>
-          <div class="sub">El bot busca cada ${status.interval_hours} h sin instrucciones. También puedes ejecutarlo manualmente.</div></div>
+          <div class="sub">El bot busca cada ${intervalText} sin instrucciones. También puedes ejecutarlo manualmente.</div></div>
         ${stateBadge}
       </div>
       <div class="card-body">
