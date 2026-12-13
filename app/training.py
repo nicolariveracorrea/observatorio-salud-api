@@ -3,8 +3,9 @@
 Reglas de honestidad:
   - Solo usa datos numéricos del panel (mortalidad, ambiente, pobreza y agua).
   - No usa papers, noticias ni documentos: esos son evidencia para revisión.
-  - Cada corrida es un candidato versionado; no cambia el dashboard, el índice
-    ni el modelo activo. La promoción es una decisión humana.
+  - Cada corrida es un candidato versionado. Si cumple guardrails explícitos,
+    la ficha activa del backend y de la PWA se actualiza automáticamente; el
+    dashboard estático y el índice público no se regeneran solos.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import logging
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,13 @@ PANEL_PATH = TRAINING_DATA / "panel_modelo_ampliado.csv"
 TRAIN_END = 2020
 AUTORUN_INITIAL_DELAY = 60
 AUTORUN_CHECK_SECONDS = 1800
+
+# Guardrails de promoción automática. El candidato solo reemplaza la ficha
+# activa si no degrada la persistencia y mejora el mejor AUC ambiental.
+PROMOTION_AUC_TOLERANCE = 0.005
+PROMOTION_R2_TOLERANCE = 0.01
+PROMOTION_F1_TOLERANCE = 0.01
+PROMOTION_ENV_AUC_MIN_GAIN = 0.005
 
 try:  # Dependencias pesadas: el backend debe seguir arrancando sin ellas.
     import joblib
@@ -90,6 +99,377 @@ def _round(value: Any, digits: int = 3) -> Any:
         return round(float(value), digits)
     except (TypeError, ValueError):
         return value
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_metric(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{float(value):.3f}".replace(".", ",")
+
+
+def summary_metrics(summary: dict[str, Any] | None) -> dict[str, float | None]:
+    """Extrae las métricas comparables de un resumen, sea el base o un candidato.
+
+    El resumen base histórico guarda las métricas en listas
+    ``regression``/``classification``; las corridas nuevas agregan los bloques
+    ``persistence`` y ``best_environmental``. Aquí se aceptan ambos formatos.
+    """
+    metrics: dict[str, float | None] = {
+        "persistence_auc": None,
+        "persistence_f1": None,
+        "persistence_r2": None,
+        "environmental_auc": None,
+        "environmental_r2": None,
+    }
+    if not isinstance(summary, dict):
+        return metrics
+
+    persistence = summary.get("persistence")
+    if isinstance(persistence, dict):
+        metrics["persistence_auc"] = _as_float(persistence.get("auc"))
+        metrics["persistence_f1"] = _as_float(persistence.get("f1"))
+        metrics["persistence_r2"] = _as_float(persistence.get("r2"))
+
+    best = summary.get("best_environmental")
+    if isinstance(best, dict):
+        metrics["environmental_auc"] = _as_float(best.get("auc"))
+        metrics["environmental_r2"] = _as_float(best.get("r2"))
+
+    classification = summary.get("classification")
+    if isinstance(classification, list):
+        for row in classification:
+            if not isinstance(row, dict):
+                continue
+            model_id = str(row.get("model_id", "")).strip().lower()
+            if model_id.startswith("persistencia"):
+                if metrics["persistence_auc"] is None:
+                    metrics["persistence_auc"] = _as_float(row.get("auc"))
+                if metrics["persistence_f1"] is None:
+                    metrics["persistence_f1"] = _as_float(row.get("f1"))
+                break
+        if metrics["environmental_auc"] is None:
+            env_auc = [
+                value
+                for row in classification
+                if isinstance(row, dict)
+                and "persistencia" not in str(row.get("model_id", "")).lower()
+                for value in [_as_float(row.get("auc"))]
+                if value is not None
+            ]
+            if env_auc:
+                metrics["environmental_auc"] = max(env_auc)
+
+    regression = summary.get("regression")
+    if isinstance(regression, list):
+        for row in regression:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("model_id", "")).strip().lower().startswith("persistencia"):
+                if metrics["persistence_r2"] is None:
+                    metrics["persistence_r2"] = _as_float(row.get("r2"))
+                break
+        if metrics["environmental_r2"] is None:
+            env_r2 = [
+                value
+                for row in regression
+                if isinstance(row, dict)
+                and "persistencia" not in str(row.get("model_id", "")).lower()
+                for value in [_as_float(row.get("r2"))]
+                if value is not None
+            ]
+            if env_r2:
+                metrics["environmental_r2"] = max(env_r2)
+    return metrics
+
+
+def has_temporal_validation(summary: dict[str, Any] | None) -> bool:
+    """True solo si el resumen declara periodos y tamaños de train/test."""
+    if not isinstance(summary, dict):
+        return False
+    train_period = str(summary.get("train_period") or "").strip()
+    test_period = str(summary.get("test_period") or "").strip()
+    n_train = _as_float(summary.get("n_train"))
+    n_test = _as_float(summary.get("n_test"))
+    return bool(
+        train_period
+        and test_period
+        and n_train is not None
+        and n_train > 0
+        and n_test is not None
+        and n_test > 0
+    )
+
+
+@dataclass(frozen=True)
+class PromotionDecision:
+    """Resultado explícito de comparar un candidato con la ficha activa."""
+
+    promote: bool
+    reason: str
+    candidate: dict[str, float | None]
+    active: dict[str, float | None]
+    checks: dict[str, bool]
+
+
+def evaluate_promotion(
+    candidate: dict[str, Any] | None,
+    active: dict[str, Any] | None,
+) -> PromotionDecision:
+    """Aplica los guardrails sin escribir nada.
+
+    - No promueve si falta validación temporal o alguna métrica.
+    - No degrada persistencia: AUC ≥ activo − 0,005; R² ≥ activo − 0,01;
+      F1 ≥ activo − 0,01.
+    - Solo promueve si el mejor AUC ambiental supera al activo por más de 0,005.
+    """
+    candidate_metrics = summary_metrics(candidate)
+    active_metrics = summary_metrics(active)
+    checks = {
+        "temporal_validation": False,
+        "persistence_auc": False,
+        "persistence_r2": False,
+        "persistence_f1": False,
+        "environmental_auc": False,
+    }
+
+    if not has_temporal_validation(candidate):
+        return PromotionDecision(
+            False,
+            "No promovido: el candidato no declara validación temporal completa "
+            "(periodos de train/test y tamaños de cohorte).",
+            candidate_metrics,
+            active_metrics,
+            checks,
+        )
+    if not has_temporal_validation(active):
+        return PromotionDecision(
+            False,
+            "No promovido: la ficha activa no declara validación temporal completa.",
+            candidate_metrics,
+            active_metrics,
+            checks,
+        )
+
+    required = {
+        "persistence_auc": "AUC de persistencia",
+        "persistence_r2": "R² de persistencia",
+        "persistence_f1": "F1 de persistencia",
+        "environmental_auc": "mejor AUC ambiental",
+    }
+    missing = [label for key, label in required.items() if candidate_metrics[key] is None]
+    missing += [
+        f"{label} del activo"
+        for key, label in required.items()
+        if active_metrics[key] is None
+    ]
+    if missing:
+        return PromotionDecision(
+            False,
+            "No promovido: faltan métricas obligatorias ("
+            + ", ".join(missing)
+            + ").",
+            candidate_metrics,
+            active_metrics,
+            checks,
+        )
+
+    checks["temporal_validation"] = True
+    checks["persistence_auc"] = (
+        candidate_metrics["persistence_auc"]
+        >= active_metrics["persistence_auc"] - PROMOTION_AUC_TOLERANCE
+    )
+    checks["persistence_r2"] = (
+        candidate_metrics["persistence_r2"]
+        >= active_metrics["persistence_r2"] - PROMOTION_R2_TOLERANCE
+    )
+    checks["persistence_f1"] = (
+        candidate_metrics["persistence_f1"]
+        >= active_metrics["persistence_f1"] - PROMOTION_F1_TOLERANCE
+    )
+    checks["environmental_auc"] = (
+        candidate_metrics["environmental_auc"]
+        > active_metrics["environmental_auc"] + PROMOTION_ENV_AUC_MIN_GAIN
+    )
+
+    failures: list[str] = []
+    if not checks["persistence_auc"]:
+        failures.append(
+            f"AUC de persistencia {_fmt_metric(candidate_metrics['persistence_auc'])} "
+            f"< {_fmt_metric(active_metrics['persistence_auc'])} − 0,005"
+        )
+    if not checks["persistence_r2"]:
+        failures.append(
+            f"R² de persistencia {_fmt_metric(candidate_metrics['persistence_r2'])} "
+            f"< {_fmt_metric(active_metrics['persistence_r2'])} − 0,01"
+        )
+    if not checks["persistence_f1"]:
+        failures.append(
+            f"F1 de persistencia {_fmt_metric(candidate_metrics['persistence_f1'])} "
+            f"< {_fmt_metric(active_metrics['persistence_f1'])} − 0,01"
+        )
+    if not checks["environmental_auc"]:
+        failures.append(
+            f"mejor AUC ambiental {_fmt_metric(candidate_metrics['environmental_auc'])} "
+            f"no supera {_fmt_metric(active_metrics['environmental_auc'])} + 0,005"
+        )
+    if failures:
+        return PromotionDecision(
+            False,
+            "No promovido: " + "; ".join(failures) + ".",
+            candidate_metrics,
+            active_metrics,
+            checks,
+        )
+
+    reason = (
+        "Promovido: persistencia sin degradación "
+        f"(AUC {_fmt_metric(candidate_metrics['persistence_auc'])}, "
+        f"F1 {_fmt_metric(candidate_metrics['persistence_f1'])}, "
+        f"R² {_fmt_metric(candidate_metrics['persistence_r2'])}) y mejor AUC "
+        f"ambiental {_fmt_metric(candidate_metrics['environmental_auc'])} > "
+        f"{_fmt_metric(active_metrics['environmental_auc'])} + 0,005."
+    )
+    return PromotionDecision(True, reason, candidate_metrics, active_metrics, checks)
+
+
+def load_active_summary(settings: Settings) -> tuple[dict[str, Any] | None, Path | None]:
+    """Devuelve la ficha activa: primero la promovida, luego el resumen base."""
+    paths: list[Path] = []
+    if settings.model_active_summary_path:
+        paths.append(Path(settings.model_active_summary_path))
+    if settings.model_summary_path:
+        paths.append(Path(settings.model_summary_path))
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            log.warning("No se pudo leer el resumen del modelo en %s", path)
+            continue
+        if isinstance(data, dict):
+            return data, path
+    return None, None
+
+
+def _write_active_summary(settings: Settings, summary: dict[str, Any]) -> Path:
+    path = Path(settings.model_active_summary_path)  # type: ignore[arg-type]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    finally:
+        with suppress(OSError):
+            if temporary.exists():
+                temporary.unlink()
+    return path
+
+
+def _audit_promotion(conn: Any, run_id: str, detail: str) -> None:
+    """Registra la promoción automática sin atribuirla a un usuario humano."""
+    conn.execute(
+        """INSERT INTO audit_log (user_id, action, entity, entity_id, detail, ip, created_at)
+           VALUES (NULL, 'model.promote', 'modelo', ?, ?, '', ?)""",
+        (run_id, detail[:1000], now_iso()),
+    )
+
+
+def promote_if_eligible(
+    settings: Settings,
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Evalúa y, si corresponde, escribe la ficha activa.
+
+    No toca la base de datos: el llamador registra ``promoted``,
+    ``promoted_at`` y ``promotion_reason`` en la corrida y audita el evento.
+    """
+    if not settings.model_autopromote:
+        return {
+            "promoted": False,
+            "promoted_at": None,
+            "promotion_reason": (
+                "Promoción automática desactivada (OBS_MODEL_AUTOPROMOTE=0). "
+                "Candidato para revisión."
+            ),
+        }
+
+    active, _active_path = load_active_summary(settings)
+    if active is None:
+        return {
+            "promoted": False,
+            "promoted_at": None,
+            "promotion_reason": "No promovido: no hay una ficha activa legible para comparar.",
+        }
+
+    decision = evaluate_promotion(summary, active)
+    if not decision.promote:
+        return {
+            "promoted": False,
+            "promoted_at": None,
+            "promotion_reason": decision.reason,
+        }
+
+    stamp = now_iso()
+    previous_version = active.get("version")
+    active_payload = dict(summary)
+    active_payload.update(
+        {
+            "promoted": 1,
+            "promoted_at": stamp,
+            "promoted_version": summary.get("version"),
+            "promotion_reason": decision.reason,
+            "previous_version": previous_version,
+            "active_summary_written_at": stamp,
+            "promotion": {
+                "promoted": True,
+                "promoted_at": stamp,
+                "version": summary.get("version"),
+                "previous_version": previous_version,
+                "reason": decision.reason,
+                "candidate_metrics": decision.candidate,
+                "active_metrics": decision.active,
+                "checks": decision.checks,
+                "thresholds": {
+                    "persistence_auc_tolerance": PROMOTION_AUC_TOLERANCE,
+                    "persistence_r2_tolerance": PROMOTION_R2_TOLERANCE,
+                    "persistence_f1_tolerance": PROMOTION_F1_TOLERANCE,
+                    "environmental_auc_min_gain": PROMOTION_ENV_AUC_MIN_GAIN,
+                },
+            },
+        }
+    )
+    try:
+        _write_active_summary(settings, active_payload)
+    except OSError as exc:
+        log.exception("No se pudo escribir la ficha activa del modelo")
+        return {
+            "promoted": False,
+            "promoted_at": None,
+            "promotion_reason": (
+                "No promovido: no se pudo escribir la ficha activa "
+                f"({type(exc).__name__})."
+            ),
+        }
+    log.info("Modelo promovido automáticamente: %s", summary.get("version"))
+    return {
+        "promoted": True,
+        "promoted_at": stamp,
+        "promotion_reason": decision.reason,
+        "active_summary": active_payload,
+    }
 
 
 def _metrics_reg(y_true: Any, y_pred: Any) -> dict[str, Any]:
@@ -332,8 +712,10 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
         "kind": "candidato_automatico",
         "generated_at": now_iso(),
         "trigger": "auto",
+        "evaluation_id": "temporal-2021-2022",
         "training_data": PANEL_PATH.name,
         "panel_sha256": panel_sha,
+        "model_fast": bool(settings.model_fast),
         "question": (
             "Con información hasta el mes t-1, ¿cómo se predice la mortalidad del mes t "
             "en los 25 departamentos?"
@@ -365,10 +747,30 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
         "classification": classification_rows,
         "note": (
             "Corrida automática sobre el panel estructurado versionado. No usa papers ni "
-            "documentos. Es un candidato: no cambia el dashboard, el índice ni el modelo activo."
+            "documentos. La promoción automática solo actualiza la ficha activa del "
+            "backend y la PWA si se cumplen los guardrails; el dashboard estático y el "
+            "índice público no se regeneran solos."
         ),
         "artifact": artifact_path.name,
     }
+
+    promotion = promote_if_eligible(settings, summary)
+    promoted = bool(promotion["promoted"])
+    promoted_at = promotion["promoted_at"]
+    promotion_reason = str(promotion["promotion_reason"] or "")
+    if promoted:
+        message = (
+            "Corrida completada. Versión promovida automáticamente: la ficha activa "
+            "del backend y la PWA se actualizaron. El dashboard estático y el índice "
+            "no se regeneran solos."
+        )
+    elif promotion_reason:
+        message = f"Corrida completada. {promotion_reason}"
+    else:
+        message = (
+            "Corrida completada. Candidato para revisión. Promoción automática "
+            "desactivada (OBS_MODEL_AUTOPROMOTE=0)."
+        )
 
     with db(settings) as conn:
         conn.execute(
@@ -377,7 +779,8 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
                    auc_persistence = ?, auc_environmental = ?, f1_persistence = ?,
                    f1_environmental = ?, r2_persistence = ?, r2_environmental = ?,
                    mae_persistence = ?, mae_environmental = ?, panel_sha256 = ?,
-                   summary_json = ?, artifact_path = ?, message = ?
+                   summary_json = ?, artifact_path = ?, message = ?,
+                   promoted = ?, promoted_at = ?, promotion_reason = ?
                WHERE id = ?""",
             (
                 now_iso(),
@@ -397,10 +800,19 @@ def _run_training(settings: Settings, run_id: str) -> dict[str, Any]:
                 panel_sha,
                 json.dumps(summary, ensure_ascii=False),
                 str(artifact_path),
-                "Corrida completada. Candidato para revisión humana.",
+                message,
+                1 if promoted else 0,
+                promoted_at,
+                promotion_reason,
                 run_id,
             ),
         )
+        if promoted:
+            _audit_promotion(
+                conn,
+                run_id,
+                f"{version} · {promotion_reason}",
+            )
     return summary
 
 
@@ -458,6 +870,9 @@ def model_run_row(row: Any, include_summary: bool = False) -> dict[str, Any]:
         "mae_environmental": data.get("mae_environmental"),
         "panel_sha256": data.get("panel_sha256", ""),
         "message": data.get("message", ""),
+        "promoted": bool(data.get("promoted", 0)),
+        "promoted_at": data.get("promoted_at"),
+        "promotion_reason": data.get("promotion_reason", ""),
         "created_at": data.get("created_at"),
     }
     if include_summary and data.get("summary_json"):
@@ -490,6 +905,101 @@ def mark_stale_model_runs(settings: Settings) -> None:
                WHERE status = 'running'""",
             (now_iso(),),
         )
+
+
+def reconcile_model_promotion(settings: Settings) -> dict[str, Any] | None:
+    """Evalúa al arrancar un candidato que aún no tiene decisión registrada.
+
+    Cubre las corridas creadas antes de existir la promoción automática
+    (``promoted = 0`` y ``promotion_reason`` vacío). Si la corrida ya fue
+    promovida pero la ficha activa se perdió (por ejemplo, disco efímero), la
+    restaura desde ``summary_json``. No re-evalúa candidatos que ya tienen un
+    motivo registrado.
+    """
+    with db(settings) as conn:
+        row = conn.execute(
+            """SELECT * FROM model_runs
+               WHERE status = 'ok' AND summary_json != ''
+               ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+    if row is None:
+        return None
+
+    data = dict(row)
+    try:
+        summary = json.loads(data.get("summary_json") or "{}")
+    except (TypeError, ValueError):
+        log.warning("La corrida %s tiene un summary_json ilegible", data.get("id"))
+        return None
+    if not isinstance(summary, dict) or not summary:
+        return None
+
+    active_path = Path(settings.model_active_summary_path)  # type: ignore[arg-type]
+    if data.get("promoted"):
+        if not active_path.exists():
+            payload = dict(summary)
+            payload.setdefault("promoted", 1)
+            payload.setdefault("promoted_at", data.get("promoted_at"))
+            payload.setdefault("promotion_reason", data.get("promotion_reason", ""))
+            try:
+                _write_active_summary(settings, payload)
+                log.info("Ficha activa restaurada desde la corrida %s", data["id"])
+            except OSError:
+                log.exception("No se pudo restaurar la ficha activa del modelo")
+        return {
+            "promoted": True,
+            "promoted_at": data.get("promoted_at"),
+            "promotion_reason": data.get("promotion_reason", ""),
+        }
+
+    if str(data.get("promotion_reason") or "").strip():
+        previous_reason = str(data.get("promotion_reason") or "").strip()
+        # Un candidato dejado "para revisión" solo porque la promoción estaba
+        # desactivada se puede evaluar cuando se vuelve a activar y se reinicia.
+        if not previous_reason.startswith("Promoción automática desactivada"):
+            return {
+                "promoted": False,
+                "promoted_at": None,
+                "promotion_reason": previous_reason,
+            }
+
+    if not settings.model_autopromote:
+        return None
+
+    promotion = promote_if_eligible(settings, summary)
+    promoted = bool(promotion["promoted"])
+    promoted_at = promotion["promoted_at"]
+    promotion_reason = str(promotion["promotion_reason"] or "")
+    if promoted:
+        message = (
+            "Corrida completada. Versión promovida automáticamente al reiniciar el "
+            "servicio: la ficha activa del backend y la PWA se actualizaron. El "
+            "dashboard estático y el índice no se regeneran solos."
+        )
+    elif promotion_reason:
+        message = f"Corrida completada. {promotion_reason}"
+    else:
+        message = "Corrida completada. Candidato para revisión."
+
+    with db(settings) as conn:
+        conn.execute(
+            """UPDATE model_runs SET promoted = ?, promoted_at = ?, promotion_reason = ?,
+                   message = ? WHERE id = ?""",
+            (
+                1 if promoted else 0,
+                promoted_at,
+                promotion_reason,
+                message,
+                data["id"],
+            ),
+        )
+        if promoted:
+            _audit_promotion(
+                conn,
+                data["id"],
+                f"{summary.get('version', '')} · {promotion_reason}",
+            )
+    return promotion
 
 
 class TrainingBusyError(RuntimeError):

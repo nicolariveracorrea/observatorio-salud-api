@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import time
 from pathlib import Path
 
@@ -231,6 +232,35 @@ def test_password_change_invalidates_session(client: TestClient):
     assert client.get("/api/auth/me", headers=new_headers).status_code == 200
 
 
+def test_model_status_prefers_promoted_active_summary(client: TestClient):
+    settings = client.app.state.settings
+    active_path = Path(settings.model_active_summary_path)
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    active = {
+        "version": "auto-promovido-prueba",
+        "train_period": "2017-2020",
+        "test_period": "2021-01 a 2022-12",
+        "n_train": 1175,
+        "n_test": 600,
+        "promoted": 1,
+        "promoted_at": "2026-12-12T00:00:00+00:00",
+        "promotion_reason": "Promovido: prueba de ficha activa.",
+        "persistence": {"auc": 0.915, "f1": 0.942, "r2": 0.579},
+        "best_environmental": {"auc": 0.633, "r2": -0.603},
+    }
+    active_path.write_text(json.dumps(active), encoding="utf-8")
+
+    headers = admin_headers(client)
+    payload = client.get("/api/model/status", headers=headers).json()
+    assert payload["available"] is True
+    assert payload["source"].endswith("data/models/active_summary.json")
+    assert payload["summary"]["version"] == "auto-promovido-prueba"
+    assert payload["version"] == "auto-promovido-prueba"
+    assert payload["promoted"] is True
+    assert payload["promoted_at"] == "2026-12-12T00:00:00+00:00"
+    assert payload["promotion_reason"] == "Promovido: prueba de ficha activa."
+
+
 def test_model_training_creates_candidate(client: TestClient):
     headers = admin_headers(client)
     status = client.get("/api/model/status", headers=headers)
@@ -238,6 +268,7 @@ def test_model_training_creates_candidate(client: TestClient):
     training = status.json()["training"]
     assert training["available"] is True
     assert training["autotrain"] is False
+    assert training["autopromote"] is True
 
     started = client.post("/api/model/train", headers=headers)
     assert started.status_code == 202, started.text
@@ -260,10 +291,17 @@ def test_model_training_creates_candidate(client: TestClient):
     assert latest["summary"]["best_environmental"]["classification_model"] in {
         "Logística ambiental", "Random Forest ambiental", "Gradient Boosting ambiental"
     }
+    assert isinstance(latest["promoted"], bool)
+    assert "promoted_at" in latest
+    assert latest["promotion_reason"]
 
     runs = client.get("/api/model/runs", headers=headers)
     assert runs.status_code == 200
-    assert runs.json()["items"][0]["id"] == run_id
+    first = runs.json()["items"][0]
+    assert first["id"] == run_id
+    assert isinstance(first["promoted"], bool)
+    assert "promoted_at" in first
+    assert "promotion_reason" in first
 
     audit = client.get("/api/audit", headers=headers)
     assert "model.train" in {item["action"] for item in audit.json()["items"]}

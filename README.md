@@ -1,8 +1,8 @@
 # Backend del Observatorio de Salud Territorial
 
-API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **reentrenamiento automático con el panel estructurado versionado**, que genera versiones candidatas con validación temporal para revisión. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
+API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **reentrenamiento automático con el panel estructurado versionado**, que genera versiones candidatas con validación temporal y una **promoción automática con guardrails** de la ficha activa del backend/PWA. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
 
-> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El reentrenamiento automático usa solo el panel numérico validado (mortalidad, ambiente, pobreza y agua), no papers ni noticias. Cada corrida es un **candidato**: no reemplaza el modelo activo ni el dashboard hasta que una persona revise las métricas y apruebe la promoción. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
+> **Principio de honestidad:** los documentos **no entrenan** el modelo y los datasets cargados **no cambian automáticamente** el dashboard público. El reentrenamiento automático usa solo el panel numérico validado (mortalidad, ambiente, pobreza y agua), no papers ni noticias. Cada corrida es un **candidato**. La promoción automática solo reemplaza la **ficha activa del backend/PWA** si no degrada la persistencia y mejora el mejor AUC ambiental; el **dashboard estático y el índice no se regeneran solos**. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
 
 ## Qué incluye
 
@@ -12,21 +12,22 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`, con copia de respaldo versionada.
-- Reentrenamiento automático cada 24 h (configurable) y botón manual para administradores; versiones candidatas con AUC, F1, R², MAE y artefacto `.joblib`.
+- Reentrenamiento automático cada 24 h (configurable) y botón manual para administradores; versiones candidatas con AUC, F1, R², MAE y artefacto `.joblib`, con promoción automática de la ficha activa bajo guardrails.
 - Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA, autoguardado de cada hallazgo en Documentos y revisión humana.
 - Auditoría de accesos y cambios.
 - Tests de API con `pytest` y `TestClient`.
 
 ## Lo que todavía no hace
 
-- No promueve automáticamente una versión candidata al dashboard ni al modelo activo.
+- No regenera el dashboard estático ni el índice público a partir de la ficha activa promovida. La promoción automática actualiza el backend y la PWA, no los productos publicados.
+- No usa el modelo ambiental como alerta temprana: su AUC sigue por debajo de la persistencia y su R² es negativo.
 - No incorpora automáticamente los datasets publicados al HTML del dashboard.
 - No usa los papers como variables del modelo ni los indexa.
 - No sustituye una revisión sistemática ni valida la calidad metodológica de los hallazgos.
 - No tiene recuperación de contraseña por correo ni MFA.
 - En el plan gratuito de Render, SQLite, los artefactos y los archivos son efímeros y el servicio se duerme.
 
-Para que una versión candidata llegue al dashboard hay que revisar sus métricas, aprobarla y regenerar el HTML con el panel correspondiente. Ese paso no se automatiza para no presentar un modelo no revisado como si fuera el activo.
+Para que una versión promovida llegue al dashboard público hay que regenerar el HTML de forma deliberada con el panel correspondiente y revisar el resultado. La promoción automática se limita a la ficha activa del backend/PWA para no presentar un modelo no revisado en los productos publicados.
 
 ## Estructura
 
@@ -38,7 +39,7 @@ Para que una versión candidata llegue al dashboard hay que revisar sus métrica
 │   ├── security.py     Hash de contraseñas y tokens
 │   ├── ingest.py       Validación de CSV/XLSX
 │   ├── bot.py          Radar de evidencia (PubMed, noticias y resumen IA)
-│   ├── training.py     Reentrenamiento con panel estructurado y versiones candidatas
+│   ├── training.py     Reentrenamiento, guardrails y promoción de la ficha activa
 │   ├── training/data/  Panel versionado y resumen base del modelo
 │   ├── storage.py      Guardado seguro de archivos
 │   ├── main.py         API FastAPI
@@ -151,23 +152,43 @@ Se guardan en `data/documents/` con nombre aleatorio, hash SHA-256 y metadatos. 
 - Cohorte: 1 175 train (2017–2020) y 600 test (2021–2022).
 - Cobertura: 1 775 de 2 200 unidades elegibles (80,7 %).
 
-El panel **Modelo** permite lanzar un reentrenamiento manual (solo admin) y muestra las corridas automáticas. El pipeline:
+El panel **Modelo** permite lanzar un reentrenamiento manual (solo admin), muestra las corridas automáticas y refresca el estado cada 60 segundos sin recargar la página. El pipeline:
 
 1. Usa `app/training/data/panel_modelo_ampliado.csv`, una copia versionada del panel estructurado, no los papers ni los documentos.
 2. Construye los mismos lags y variables del protocolo: mortalidad, PM2.5, precipitación, temperatura, pobreza, agua y estacionalidad.
 3. Entrena con 2017–2020 y evalúa con 2021–2022.
 4. Compara persistencia, modelos ambientales y modelos con persistencia; calcula AUC, F1, R² y MAE.
 5. Guarda una versión candidata, el resumen JSON y un artefacto `.joblib` en `data/models/`.
-6. No cambia el modelo activo, el índice ni el dashboard. La promoción es una revisión humana.
+6. Al terminar una corrida `ok`, evalúa la promoción automática. Si el candidato cumple los guardrails, escribe `data/models/active_summary.json`; si no, deja el candidato y registra el motivo.
+
+### Promoción automática con guardrails
+
+La promoción automática está activada por defecto (`OBS_MODEL_AUTOPROMOTE=1`). Un candidato **solo** reemplaza la ficha activa si:
+
+- Tiene validación temporal y métricas de persistencia y ambientales, igual que la ficha activa.
+- **No degrada la persistencia:** AUC ≥ activo − 0,005; R² ≥ activo − 0,01; F1 ≥ activo − 0,01.
+- **Mejora el mejor AUC ambiental:** candidato > activo + 0,005.
+
+Cuando promueve, el backend:
+
+1. Escribe el resumen del candidato en `data/models/active_summary.json` con `promoted=1`, `promoted_at`, versión, versión anterior y motivo.
+2. Registra `promoted`, `promoted_at` y `promotion_reason` en `model_runs`.
+3. Audita `model.promote` con `user_id = NULL`, porque la decisión es automática y no de una persona.
+4. Expone esos campos en `GET /api/model/status` y `GET /api/model/runs`.
+
+`GET /api/model/status` y la PWA prefieren `data/models/active_summary.json`; si no existe, usan el resumen base versionado (`app/training/data/resumen_base.json`). Al arrancar, el backend evalúa el último candidato `ok` que no tenga una decisión registrada. Así, un candidato creado antes de activar esta función se promueve en el siguiente reinicio si cumple los guardrails. Los candidatos que ya fallaron no se re-evalúan en cada arranque.
+
+> **Límite explícito:** la promoción automática solo actualiza la ficha activa del backend y de la PWA. **No regenera el dashboard estático ni el índice público**, y no convierte el modelo ambiental en una alerta: la persistencia sigue siendo la referencia con mejor desempeño. Si se desactiva `OBS_MODEL_AUTOPROMOTE`, el candidato queda para revisión y se puede promover al reactivar la opción y reiniciar.
 
 Variables:
 
 | Variable | Uso |
 |---|---|
 | `OBS_MODEL_AUTOTRAIN` | `1`/`0`. Activa la corrida programada. |
+| `OBS_MODEL_AUTOPROMOTE` | `1`/`0`. Activa la promoción automática con guardrails (1 por defecto). |
 | `OBS_MODEL_INTERVAL_HOURS` | Horas entre corridas (24 por defecto). |
 | `OBS_MODEL_FAST` | `1` reduce árboles para pruebas locales; en producción usar `0`. |
-| `OBS_MODEL_SUMMARY` | Ruta opcional al resumen del modelo activo. |
+| `OBS_MODEL_SUMMARY` | Ruta opcional al resumen base del modelo activo. |
 
 > El reentrenamiento automático **no es entrenamiento con papers**. Un PDF no es una fila del panel; para incorporar evidencia documental haría falta extracción, codificación y validación, que no forma parte de esta fase.
 
@@ -246,7 +267,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo y registro en auditoría. En total son **15 pruebas**.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **24 pruebas**.
 
 ## Despliegue en Render
 
@@ -279,7 +300,7 @@ Así SQLite y los documentos sobreviven a los despliegues. Programa respaldos de
 ## Siguiente fase
 
 1. Conectar la publicación de datasets con la generación del dashboard (exportación validada y revisión).
-2. Añadir una promoción explícita de la versión candidata: comparar, aprobar y actualizar el resumen activo y el dashboard.
+2. Llevar la ficha activa promovida al dashboard estático con un paso deliberado de regeneración y revisión.
 3. Mover SQLite a PostgreSQL y los archivos a un almacenamiento de objetos si el equipo crece.
 4. Añadir recuperación de contraseña, MFA y política de retención de auditoría.
 5. Evaluar una capa de evidencia extraída de papers con revisión humana; nunca presentarla como coeficiente del modelo sin validación.

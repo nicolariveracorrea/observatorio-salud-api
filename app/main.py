@@ -2,8 +2,9 @@
 
 FastAPI + SQLite, sin ORM. Los datos y los documentos se centralizan aquí. El
 reentrenamiento automático usa el panel estructurado y produce versiones
-candidatas; no reemplaza el modelo activo. El dashboard público sigue siendo
-estático y solo cambia cuando se ejecuta su generador de forma deliberada.
+candidatas. Una promoción automática con guardrails puede actualizar la ficha
+activa del backend y la PWA, pero nunca el dashboard estático ni el índice:
+esos solo cambian cuando se ejecuta su generador de forma deliberada.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ from .training import (
     latest_model_run,
     list_model_runs,
     mark_stale_model_runs,
+    reconcile_model_promotion,
     training_available,
 )
 
@@ -233,21 +235,52 @@ def _document_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summary_source(path: Path, settings: Settings) -> str:
+    root = Path(settings.base_dir).parent
+    return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+
+
+def _read_summary(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _model_payload(settings: Settings) -> dict[str, Any]:
-    path = Path(settings.model_summary_path) if settings.model_summary_path else None
-    if not path or not path.exists():
+    # La ficha promovida manda. El resumen base versionado sigue siendo el
+    # respaldo si la promoción automática todavía no se ejecutó.
+    candidates: list[Path] = []
+    if settings.model_active_summary_path:
+        candidates.append(Path(settings.model_active_summary_path))
+    if settings.model_summary_path:
+        candidates.append(Path(settings.model_summary_path))
+
+    found_path: Path | None = None
+    summary: dict[str, Any] | None = None
+    for path in candidates:
+        if not path.exists():
+            continue
+        data = _read_summary(path)
+        if data is not None:
+            found_path, summary = path, data
+            break
+    if summary is None or found_path is None:
+        if any(path.exists() for path in candidates):
+            return {"available": False, "message": "El resumen del modelo no se pudo leer."}
         return {
             "available": False,
             "message": "Todavía no hay un resumen de evaluación del modelo en el servidor.",
         }
-    try:
-        summary = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"available": False, "message": "El resumen del modelo no se pudo leer."}
     return {
         "available": True,
-        "source": str(path.relative_to(Path(settings.base_dir).parent)) if path.is_relative_to(Path(settings.base_dir).parent) else str(path),
+        "source": _summary_source(found_path, settings),
         "summary": summary,
+        "version": summary.get("version"),
+        "promoted": bool(summary.get("promoted")),
+        "promoted_at": summary.get("promoted_at"),
+        "promotion_reason": summary.get("promotion_reason", ""),
     }
 
 
@@ -270,6 +303,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         seed_admin(settings)
         mark_stale_runs(settings)
         mark_stale_model_runs(settings)
+        try:
+            # Candidatos creados antes de la promoción automática: si cumplen
+            # los guardrails, se promueven al arrancar sin intervención humana.
+            reconcile_model_promotion(settings)
+        except Exception:  # noqa: BLE001 - no debe impedir el arranque
+            log.exception("No se pudo conciliar la promoción automática del modelo")
         try:
             backfill_finding_documents(settings)
         except Exception:  # noqa: BLE001 - el volcado no debe impedir el arranque
@@ -870,6 +909,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         payload["training"] = {
             **training_available(),
             "autotrain": bool(settings.model_autotrain),
+            "autopromote": bool(settings.model_autopromote),
             "interval_hours": settings.model_interval_hours,
             "running": manager.running,
             "run_id": manager.run_id,
@@ -907,7 +947,10 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         return {
             "run_id": run_id,
             "status": "running",
-            "message": "Reentrenamiento iniciado. Es un candidato para revisión.",
+            "message": (
+                "Reentrenamiento iniciado. Al terminar se evalúa la promoción "
+                "automática con guardrails; el dashboard estático no se regenera."
+            ),
         }
 
     # ------------------------------------------------------------------- bot

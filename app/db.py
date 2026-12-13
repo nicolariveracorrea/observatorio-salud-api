@@ -174,12 +174,23 @@ CREATE TABLE IF NOT EXISTS model_runs (
     summary_json TEXT NOT NULL DEFAULT '',
     artifact_path TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL DEFAULT '',
+    promoted INTEGER NOT NULL DEFAULT 0,
+    promoted_at TEXT,
+    promotion_reason TEXT NOT NULL DEFAULT '',
     created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_model_runs_started ON model_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_model_runs_status ON model_runs(status);
 """
+
+# Columnas agregadas después de la primera versión del esquema. Se aplican con
+# ALTER TABLE para no perder corridas existentes en instalaciones ya desplegadas.
+MODEL_RUN_MIGRATIONS = {
+    "promoted": "INTEGER NOT NULL DEFAULT 0",
+    "promoted_at": "TEXT",
+    "promotion_reason": "TEXT NOT NULL DEFAULT ''",
+}
 
 
 def now_iso() -> str:
@@ -206,7 +217,11 @@ def db(settings: Settings) -> Iterator[sqlite3.Connection]:
 def init_db(settings: Settings) -> None:
     with db(settings) as conn:
         conn.executescript(SCHEMA)
-        conn.execute("PRAGMA user_version = 1")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(model_runs)")}
+        for name, ddl in MODEL_RUN_MIGRATIONS.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE model_runs ADD COLUMN {name} {ddl}")
+        conn.execute("PRAGMA user_version = 2")
 
 
 def seed_admin(settings: Settings) -> None:

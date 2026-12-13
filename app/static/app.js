@@ -18,6 +18,8 @@ const state = {
   radarTimer: null,
   radarPollInFlight: false,
   modelTimer: null,
+  modelRefreshTimer: null,
+  modelRefreshInFlight: false,
 };
 const PAGES = {
   resumen: { title: "Resumen", icon: "◧" },
@@ -286,7 +288,7 @@ async function renderResumen() {
         <div class="card-body">
           <p class="note">${model.available ? "Resumen de evaluación cargado en el servidor. Consulta las métricas y la versión en la sección Modelo." : esc(model.message || "Aún no hay resumen del modelo.")}</p>
           <a class="btn ghost mt" href="#modelo">Abrir ficha del modelo</a>
-          <div class="note mt"><b>Recordatorio:</b> el modelo no se reentrena con cada carga. La corrida programada usa el panel completo y deja un candidato para revisión.</div>
+          <div class="note mt"><b>Recordatorio:</b> el modelo no se reentrena con cada carga. La corrida programada usa el panel completo y evalúa el candidato con guardrails; si no degrada la persistencia y mejora el AUC ambiental, actualiza la ficha activa del backend y la PWA. El dashboard estático y el índice no se regeneran solos.</div>
         </div>
       </div>
     </section>`;
@@ -533,6 +535,11 @@ function stopModelPolling() {
     clearTimeout(state.modelTimer);
     state.modelTimer = null;
   }
+  if (state.modelRefreshTimer) {
+    clearInterval(state.modelRefreshTimer);
+    state.modelRefreshTimer = null;
+  }
+  state.modelRefreshInFlight = false;
 }
 
 function scheduleModelPolling(delay = 3500) {
@@ -550,14 +557,33 @@ function scheduleModelPolling(delay = 3500) {
   }, delay);
 }
 
+function startModelAutoRefresh() {
+  // Refresco silencioso cada 60 s: si la corrida promueve una versión, el
+  // panel lo muestra sin recargar la página ni pulsar nada.
+  if (state.modelRefreshTimer) return;
+  state.modelRefreshTimer = setInterval(async () => {
+    if (state.page !== "modelo" || !state.token || document.visibilityState === "hidden") return;
+    if (state.modelTimer || state.modelRefreshInFlight) return;
+    state.modelRefreshInFlight = true;
+    try {
+      await renderModelo();
+    } catch (_) {
+      // La siguiente vuelta reintenta; no se interrumpe la sesión por esto.
+    } finally {
+      state.modelRefreshInFlight = false;
+    }
+  }, 60000);
+}
+
 function trainingBadge(training, latest) {
   if (training.running || latest?.status === "running") return ["Entrenando…", "warn"];
-  if (latest?.status === "ok") return ["Candidato listo", "ok"];
   if (latest?.status === "error") return ["Error", "bad"];
+  if (latest?.promoted) return ["Promovido", "ok"];
+  if (latest?.status === "ok") return ["Candidato para revisión", "warn"];
   return ["Sin corridas", "warn"];
 }
 
-function trainingPanel(training) {
+function trainingPanel(training, active = {}) {
   const t = training || {};
   const latest = t.latest || null;
   const summary = latest?.summary || null;
@@ -577,6 +603,22 @@ function trainingPanel(training) {
   const r2P = latest?.r2_persistence ?? persistence.r2;
   const r2E = latest?.r2_environmental ?? best.r2;
   const message = latest?.message || "";
+  const activeVersion = active.version || "—";
+  const activePromoted = Boolean(active.promoted);
+  const latestPromoted = Boolean(latest?.promoted);
+  const activeBadge = activePromoted
+    ? `<span class="badge ok">Promovido automáticamente</span>`
+    : `<span class="badge warn">Candidato para revisión</span>`;
+  const latestBadge = latest
+    ? latestPromoted
+      ? `<span class="badge ok">Promovido automáticamente</span>`
+      : `<span class="badge warn">Candidato para revisión</span>`
+    : `<span class="badge">Sin corridas</span>`;
+  const promotionBanner = latest?.status === "ok" && latestPromoted
+    ? `<div class="banner mt"><div class="b-ico">✓</div><div><b>Promoción automática aplicada.</b>${esc(latest.promotion_reason || "La ficha activa del backend y la PWA se actualizaron.")}</div></div>`
+    : latest?.status === "ok" && latest.promotion_reason
+      ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>No se promovió automáticamente.</b>${esc(latest.promotion_reason)}</div></div>`
+      : "";
 
   const warning = !available
     ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>Pipeline no disponible.</b>${esc(t.message || "Faltan dependencias de entrenamiento en el servidor.")}</div></div>`
@@ -588,6 +630,14 @@ function trainingPanel(training) {
     <div class="card-head"><div><h3>Reentrenamiento automático</h3><div class="sub">Panel estructurado con validación temporal · no usa papers ni documentos</div></div><span class="badge ${kind}">${label}</span></div>
     <div class="card-body">
       ${warning}
+      <div class="model-active">
+        <span class="ma-label">Modelo activo:</span>
+        <b class="ma-version">${esc(activeVersion)}</b>
+        ${activeBadge}
+        ${activePromoted && active.promoted_at ? `<span class="ma-date">${esc(fmtDate(active.promoted_at, true))}</span>` : ""}
+        <span class="ma-note">Promoción automática ${t.autopromote === false ? "desactivada" : "con guardrails"}</span>
+      </div>
+      ${promotionBanner}
       <div class="model-list">
         <div><span>Programación</span><b>${t.autotrain ? `Cada ${fmtNum(t.interval_hours)} h` : "Manual"}</b></div>
         <div><span>Próxima corrida</span><b>${esc(nextDate)}</b></div>
@@ -599,12 +649,14 @@ function trainingPanel(training) {
         <div><span>R² persistencia</span><b>${fmtDec(r2P)}</b></div>
         <div><span>Mejor R² ambiental</span><b>${fmtDec(r2E)}</b></div>
         <div><span>Versión candidata</span><b>${esc(latest?.version || "—")}</b></div>
+        <div><span>Promoción</span><b>${latestBadge}</b></div>
+        ${latestPromoted && latest?.promoted_at ? `<div><span>Promovido el</span><b>${esc(fmtDate(latest.promoted_at, true))}</b></div>` : ""}
       </div>
       <div class="actions mt">
         ${canRun ? `<button class="btn primary" id="trainModel" type="button" ${disabled ? "disabled" : ""}>${buttonText}</button>` : ""}
-        <span class="note">${running ? "La corrida puede tardar unos minutos. Esta página se actualiza sola." : "Entrena con el panel mensual versionado y guarda una versión candidata."}</span>
+        <span class="note">${running ? "La corrida puede tardar unos minutos. Esta página se actualiza sola." : "Entrena con el panel mensual versionado y evalúa el candidato con guardrails."}</span>
       </div>
-      <p class="note mt"><b>Importante:</b> el bot y los papers alimentan la biblioteca de evidencia, no el modelo. Esta corrida no cambia el dashboard, el índice ni el modelo activo: un responsable debe revisar las métricas y aprobar el candidato.</p>
+      <p class="note mt"><b>Importante:</b> la promoción automática solo actualiza la ficha activa del backend y de esta PWA; el dashboard estático y el índice público no se regeneran solos. El modelo ambiental sigue sin superar a la persistencia y no se usa como alerta. Para promocionar, el candidato no debe degradar AUC/F1/R² de persistencia y debe mejorar el mejor AUC ambiental por más de 0,005.</p>
     </div>
   </div>`;
 }
@@ -618,10 +670,11 @@ function trainingHistory(training) {
     <td><span class="badge ${run.status === "ok" ? "ok" : run.status === "error" ? "bad" : "warn"}">${esc(runStatusLabel(run.status))}</span></td>
     <td>${fmtDec(run.auc_persistence)}</td>
     <td>${fmtDec(run.r2_environmental)}</td>
+    <td>${run.promoted ? `<span class="badge ok">Promovido automáticamente</span>` : `<span class="badge warn">Candidato para revisión</span>`}</td>
     <td>${esc(run.version || "—")}</td>
   </tr>`).join("");
   return `<div class="card mt"><div class="card-head"><h3>Historial de corridas</h3><span class="badge">${runs.length === 1 ? "1 reciente" : `${runs.length} recientes`}</span></div>
-    <div class="card-body table-wrap"><table class="training-table"><thead><tr><th>Inicio</th><th>Origen</th><th>Estado</th><th>AUC persistencia</th><th>R² ambiental</th><th>Versión</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+    <div class="card-body table-wrap"><table class="training-table"><thead><tr><th>Inicio</th><th>Origen</th><th>Estado</th><th>AUC persistencia</th><th>R² ambiental</th><th>Promoción</th><th>Versión</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
 
 async function startModelTraining() {
@@ -645,15 +698,26 @@ async function renderModelo() {
   const data = await api("/model/status");
   const training = data.training || {};
   const s = data.summary || {};
+  const activePromoted = Boolean(data.promoted ?? s.promoted);
+  const activePromotedAt = data.promoted_at ?? s.promoted_at;
+  const activePromotionReason = data.promotion_reason ?? s.promotion_reason;
   let html = `<div class="page-head"><div><h2>Modelo y evaluación</h2><p>Evaluación activa y reentrenamiento automático con datos estructurados, no con papers.</p></div><span class="badge ${data.available ? "ok" : "warn"}">${data.available ? "Disponible" : "Pendiente"}</span></div>`;
   if (!data.available) {
     html += `<div class="banner warn"><div class="b-ico">!</div><div><b>Sin resumen del modelo activo.</b>${esc(data.message || "El servidor no encuentra el archivo de evaluación.")}</div></div>`;
   }
-  html += trainingPanel(training);
+  html += trainingPanel(training, {
+    version: data.version || s.version,
+    promoted: activePromoted,
+    promoted_at: activePromotedAt,
+    promotion_reason: activePromotionReason,
+  });
   html += trainingHistory(training);
   if (data.available) {
+    const activeBadge = activePromoted
+      ? `<span class="badge ok">Promovido automáticamente</span>`
+      : `<span class="badge warn">Candidato para revisión</span>`;
     html += `<div class="grid side mt">
-      <div class="card"><div class="card-head"><div><h3>Modelo activo (referencia)</h3><div class="sub">${esc(data.source || "")}</div></div></div><div class="card-body">
+      <div class="card"><div class="card-head"><div><h3>Modelo activo${activePromoted ? " · promovido" : " (referencia)"}</h3><div class="sub">${esc(data.source || "")}</div></div>${activeBadge}</div><div class="card-body">
         <div class="model-list">
           <div><span>Versión</span><b>${esc(s.version || "—")}</b></div>
           <div><span>Evaluación</span><b>${esc(s.evaluation_id || "—")}</b></div>
@@ -661,8 +725,11 @@ async function renderModelo() {
           <div><span>Prueba</span><b>${fmtNum(s.n_test)}</b></div>
           <div><span>Departamentos</span><b>${s.depts_train ? `${fmtNum(s.depts_train)} train · ${fmtNum(s.depts_test)} test` : "—"}</b></div>
           <div><span>Cobertura</span><b>${s.join_audit ? `${fmtNum(s.join_audit.cohorte_completa)} / ${fmtNum(s.join_audit.mortalidad_elegible)} (${fmtNum(s.join_audit.cobertura_pct)}%)` : "—"}</b></div>
+          <div><span>Promoción</span><b>${activePromoted ? "Automática con guardrails" : "Pendiente de revisión"}</b></div>
+          ${activePromoted && activePromotedAt ? `<div><span>Promovido el</span><b>${esc(fmtDate(activePromotedAt, true))}</b></div>` : ""}
         </div>
-        <p class="note mt"><b>Lectura honesta:</b> la persistencia (usar el valor del mes anterior) es la referencia con mejor desempeño. Los modelos ambientales tienen AUC cercano al azar y R² negativo; no se usan como alerta temprana.</p>
+        ${activePromoted && activePromotionReason ? `<p class="note mt"><b>Motivo:</b> ${esc(activePromotionReason)}</p>` : ""}
+        <p class="note mt"><b>Lectura honesta:</b> la persistencia (usar el valor del mes anterior) es la referencia con mejor desempeño. Los modelos ambientales siguen con AUC cercano al azar y R² negativo; no se usan como alerta temprana. La promoción automática solo actualiza esta ficha activa del backend y la PWA: el dashboard estático y el índice público no se regeneran solos.</p>
       </div></div>
       <div class="card"><div class="card-head"><h3>JSON del modelo activo</h3><span class="badge">solo lectura</span></div><div class="card-body"><pre class="model-json">${esc(JSON.stringify(s, null, 2))}</pre></div></div>
     </div>`;
@@ -670,6 +737,7 @@ async function renderModelo() {
   $("#page").innerHTML = html;
   const button = $("#trainModel");
   if (button) button.addEventListener("click", startModelTraining);
+  startModelAutoRefresh();
   if (training.running) scheduleModelPolling();
 }
 
