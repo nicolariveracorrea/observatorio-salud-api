@@ -1,9 +1,13 @@
-"""Evidencia documental extraída con IA y revisada por personas.
+"""Evidencia documental extraída con IA, con revisión humana y auto-aprobación.
 
 Este módulo no entrena nada por sí solo. Convierte el texto de un PDF, DOCX o
-TXT en registros estructurados *pendientes*; una persona debe aprobarlos o
-rechazarlos. Solo los registros aprobados pueden alimentar el feature opcional
-``evidence_score`` de ``training.py``.
+TXT en registros estructurados *pendientes*. Con ``OBS_EVIDENCE_AUTO_APPROVE=1``
+una regla determinista y auditable puede aprobar automáticamente registros que
+cumplen TODAS las condiciones (confianza mínima, departamento peruano
+resoluble, año 2014–2025, campos completos y dirección válida); el resto queda
+pendiente con el motivo registrado. La revisión humana posterior sigue
+disponible y solo los registros ``aprobado`` pueden alimentar el feature
+opcional ``evidence_score`` de ``training.py``.
 
 Reglas de honestidad:
   - Si el archivo no se puede leer, se devuelve un error explícito. No se
@@ -11,6 +15,7 @@ Reglas de honestidad:
   - Si el modelo no devuelve JSON válido o no encuentra evidencia, no se
     guardan registros de relleno.
   - El texto del documento se trata como datos, nunca como instrucciones.
+  - Los papers crudos nunca son filas del modelo.
 """
 
 from __future__ import annotations
@@ -55,6 +60,13 @@ AUTO_MAX_ATTEMPTS = 3
 AUTORUN_INITIAL_DELAY = 20
 AUTORUN_CHECK_SECONDS = 30
 DOCUMENT_STATE_STATUSES = ("pendiente", "procesando", "procesado", "sin_registros", "error")
+# Regla determinista de auto-aprobación (no es una aprobación "a ciegas": si
+# falta cualquier condición, el registro queda pendiente con el motivo).
+AUTO_APPROVE_RULE_VERSION = "auto-v1"
+AUTO_APPROVE_YEAR_MIN = 2014
+AUTO_APPROVE_YEAR_MAX = 2025
+AUTO_APPROVE_DIRECTIONS = ("aumenta", "disminuye", "sin_efecto")
+AUTO_APPROVE_REQUIRED_FIELDS = ("exposure", "outcome", "study_type", "key_finding", "quote")
 
 
 class EvidenceBusyError(RuntimeError):
@@ -574,8 +586,15 @@ def normalize_record(item: dict[str, Any]) -> dict[str, Any] | None:
         item.get("key_finding") or item.get("hallazgo_clave") or item.get("finding"), 700
     )
     quote = _clean(item.get("quote") or item.get("cita") or item.get("cita_textual"), 500)
-    confidence_raw = _number(
+    raw_confidence = (
         item.get("confidence") if item.get("confidence") is not None else item.get("confianza")
+    )
+    confidence_raw = _number(raw_confidence)
+    # La auto-aprobación exige confianza numérica dentro de 0–100; si el modelo
+    # la omite o devuelve algo no numérico/fuera de rango, el registro no se
+    # auto-aprueba aunque el valor almacenado sea 0 o se recorte a 100.
+    confidence_valid = (
+        confidence_raw is not None and 0 <= confidence_raw <= 100
     )
     confidence = (
         max(0, min(100, int(round(confidence_raw)))) if confidence_raw is not None else 0
@@ -597,6 +616,7 @@ def normalize_record(item: dict[str, Any]) -> dict[str, Any] | None:
         "key_finding": key_finding,
         "quote": quote,
         "confidence": confidence,
+        "_confidence_valid": confidence_valid,
         "_raw": item,
     }
 
@@ -707,6 +727,7 @@ def save_extraction(
                 {
                     "model": result.model,
                     "record": record.get("_raw", {}),
+                    "confidence_valid": bool(record.get("_confidence_valid", False)),
                     "content": result.raw_content[:8000],
                 },
                 ensure_ascii=False,
@@ -773,6 +794,8 @@ def evidence_row(row: Any) -> dict[str, Any]:
         "reviewer_name": data.get("reviewer_name", ""),
         "reviewed_at": data.get("reviewed_at"),
         "review_notes": data["review_notes"],
+        "auto_approved": bool(data.get("auto_approved", 0)),
+        "auto_rule": data.get("auto_rule", "") or "",
     }
 
 
@@ -798,12 +821,33 @@ def counts(settings: Settings) -> dict[str, int]:
     return result
 
 
+def approval_counts(settings: Settings) -> dict[str, int]:
+    """Cuenta aprobados automáticos vs. manuales para mostrar en API/UI."""
+    result = {"approved_total": 0, "auto_approved": 0, "manual_approved": 0}
+    with db(settings) as conn:
+        rows = conn.execute(
+            """SELECT auto_approved, COUNT(*) AS n
+               FROM evidence_records
+               WHERE status = 'aprobado'
+               GROUP BY auto_approved"""
+        ).fetchall()
+    for row in rows:
+        count = int(row["n"] or 0)
+        result["approved_total"] += count
+        if int(row["auto_approved"] or 0) == 1:
+            result["auto_approved"] += count
+        else:
+            result["manual_approved"] += count
+    return result
+
+
 def list_records(
     settings: Settings,
     *,
     status: str = "",
     territory: str = "",
     document_id: str = "",
+    auto_approved: str = "",
     limit: int = 50,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -818,6 +862,9 @@ def list_records(
     if document_id:
         clauses.append("e.document_id = ?")
         params.append(document_id)
+    if auto_approved in {"1", "0"}:
+        clauses.append("e.auto_approved = ?")
+        params.append(int(auto_approved))
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with db(settings) as conn:
         total = conn.execute(
@@ -831,6 +878,7 @@ def list_records(
         "items": [evidence_row(row) for row in rows],
         "total": total,
         "counts": counts(settings),
+        "approvals": approval_counts(settings),
         "limit": limit,
         "offset": offset,
     }
@@ -882,6 +930,11 @@ def update_record(
         else:
             updates.extend(["reviewed_by = ?", "reviewed_at = ?"])
             params.extend([reviewer_id, now_iso()])
+        # Cualquier decisión o edición humana deja de ser una aprobación
+        # automática: se limpia el flag y la regla/motivo automático. Un PATCH
+        # que solo cambia la nota de revisión conserva el historial.
+        if status_requested or content_changed:
+            updates.extend(["auto_approved = 0", "auto_rule = ''"])
         params.append(evidence_id)
         conn.execute(
             f"UPDATE evidence_records SET {', '.join(updates)} WHERE id = ?", params
@@ -912,6 +965,8 @@ CSV_COLUMNS = (
     ("reviewer_name", "revisor"),
     ("reviewed_at", "revisado_el"),
     ("review_notes", "nota_revision"),
+    ("auto_approved", "auto_aprobado"),
+    ("auto_rule", "regla_auto"),
     ("model", "modelo"),
     ("created_at", "creado_el"),
 )
@@ -938,7 +993,13 @@ def export_csv(settings: Settings, status: str = "aprobado") -> bytes:
         data = evidence_row(row)
         writer.writerow(
             [
-                _csv_safe(data.get(key)) if data.get(key) is not None else ""
+                (
+                    ""
+                    if data.get(key) is None
+                    else (1 if data.get(key) else 0)
+                    if key == "auto_approved"
+                    else _csv_safe(data.get(key))
+                )
                 for key, _ in CSV_COLUMNS
             ]
         )
@@ -1325,14 +1386,15 @@ def approve_pending_bulk(
                 conn.execute(
                     f"""UPDATE evidence_records
                         SET status = 'aprobado', reviewed_by = ?, reviewed_at = ?,
-                            review_notes = ?
+                            review_notes = ?, auto_approved = 0, auto_rule = ''
                         WHERE status = 'pendiente' AND id IN ({placeholders})""",
                     [reviewer_id, stamp, note, *chunk],
                 )
             else:
                 conn.execute(
                     f"""UPDATE evidence_records
-                        SET status = 'aprobado', reviewed_by = ?, reviewed_at = ?
+                        SET status = 'aprobado', reviewed_by = ?, reviewed_at = ?,
+                            auto_approved = 0, auto_rule = ''
                         WHERE status = 'pendiente' AND id IN ({placeholders})""",
                     [reviewer_id, stamp, *chunk],
                 )
@@ -1348,12 +1410,209 @@ def approve_pending_bulk(
     }
 
 
+# --------------------------------------------------- auto-aprobación por reglas
+def auto_approve_rule_text(min_confidence: int) -> str:
+    return (
+        f"{AUTO_APPROVE_RULE_VERSION}: confidence>={int(min_confidence)}; "
+        f"territorio=departamento; year={AUTO_APPROVE_YEAR_MIN}-{AUTO_APPROVE_YEAR_MAX}; "
+        f"campos={','.join(AUTO_APPROVE_REQUIRED_FIELDS)}; "
+        f"direccion={'/'.join(AUTO_APPROVE_DIRECTIONS)}"
+    )
+
+
+def _raw_confidence_valid(record: dict[str, Any]) -> bool:
+    """Valida que la confianza original fuera numérica y estuviera en 0–100.
+
+    ``normalize_record`` guarda 0 cuando el modelo omite la confianza; por eso
+    se conserva ``confidence_valid`` en ``raw_json`` para no auto-aprobar un
+    dato ausente aunque el umbral configurado sea 0.
+    """
+    stored = record.get("confidence")
+    raw_json = str(record.get("raw_json") or "")
+    try:
+        payload = json.loads(raw_json) if raw_json.strip() else None
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, dict):
+        if "confidence_valid" in payload:
+            return bool(payload.get("confidence_valid"))
+        raw = payload.get("record")
+        if isinstance(raw, dict):
+            has_key = "confidence" in raw or "confianza" in raw
+            if has_key:
+                raw_value = raw.get("confidence") if "confidence" in raw else raw.get("confianza")
+                number = _number(raw_value)
+                return number is not None and 0 <= number <= 100
+    number = _number(stored)
+    return number is not None and 0 <= number <= 100
+
+
+def evaluate_auto_approval(
+    record: dict[str, Any], min_confidence: int
+) -> tuple[bool, list[str]]:
+    """Evalúa TODAS las reglas deterministas y devuelve (aprueba, motivos)."""
+    reasons: list[str] = []
+    if not _raw_confidence_valid(record):
+        reasons.append("confianza ausente, no numérica o fuera de 0–100")
+    else:
+        try:
+            confidence = int(record.get("confidence") or 0)
+        except (TypeError, ValueError):
+            confidence = -1
+        if confidence < int(min_confidence):
+            reasons.append(f"confianza {confidence} < {int(min_confidence)}")
+    territory = str(record.get("territory") or "").strip()
+    if not resolve_department(territory):
+        reasons.append(
+            f"territorio no resuelto a departamento peruano ({territory or 'vacío'})"
+        )
+    year = record.get("year")
+    if (
+        isinstance(year, bool)
+        or not isinstance(year, int)
+        or not AUTO_APPROVE_YEAR_MIN <= year <= AUTO_APPROVE_YEAR_MAX
+    ):
+        reasons.append(
+            f"año fuera de {AUTO_APPROVE_YEAR_MIN}–{AUTO_APPROVE_YEAR_MAX} "
+            f"({year if year is not None else 'vacío'})"
+        )
+    empty_fields = [
+        field
+        for field in AUTO_APPROVE_REQUIRED_FIELDS
+        if not str(record.get(field) or "").strip()
+    ]
+    if empty_fields:
+        reasons.append("campos vacíos: " + ", ".join(empty_fields))
+    direction = str(record.get("effect_direction") or "").strip()
+    if direction not in AUTO_APPROVE_DIRECTIONS:
+        reasons.append(
+            f"dirección no válida para auto-aprobación ({direction or 'vacía'})"
+        )
+    return (not reasons, reasons)
+
+
+def auto_approve_pending_records(
+    settings: Settings, document_id: str
+) -> dict[str, Any]:
+    """Evalúa los pendientes de un documento y aprueba solo los que cumplen todo.
+
+    Deja auditoría ``evidence.auto_approve`` con user_id NULL y conteos. Es
+    idempotente: los pendientes ya evaluados (con ``auto_rule``) no se vuelven
+    a tocar ni a auditar; los aprobados/rechazados nunca se modifican aquí.
+    """
+    result: dict[str, Any] = {
+        "enabled": bool(settings.evidence_auto_approve),
+        "document_id": document_id,
+        "evaluated": 0,
+        "approved": 0,
+        "pending": 0,
+        "approved_ids": [],
+        "threshold_crossed": False,
+    }
+    if not settings.evidence_auto_approve:
+        return result
+    min_confidence = int(settings.evidence_auto_approve_min_confidence)
+    rule = auto_approve_rule_text(min_confidence)
+    stamp = now_iso()
+    approved_ids: list[int] = []
+    rejected_details: list[str] = []
+    evaluated = 0
+    from .training import evidence_progress
+
+    before_progress = evidence_progress(settings)
+    with db(settings) as conn:
+        pending_rows = conn.execute(
+            """SELECT * FROM evidence_records
+               WHERE document_id = ? AND status = 'pendiente'
+               ORDER BY id""",
+            (document_id,),
+        ).fetchall()
+        to_evaluate = [
+            row for row in pending_rows if not str(row["auto_rule"] or "").strip()
+        ]
+        evaluated = len(to_evaluate)
+        if evaluated:
+            for row in to_evaluate:
+                data = dict(row)
+                ok, reasons = evaluate_auto_approval(data, min_confidence)
+                record_id = int(data["id"])
+                if ok:
+                    cursor = conn.execute(
+                        """UPDATE evidence_records
+                           SET status = 'aprobado', auto_approved = 1, auto_rule = ?,
+                               reviewed_by = NULL, reviewed_at = ?,
+                               review_notes = CASE
+                                 WHEN TRIM(review_notes) = '' THEN ?
+                                 ELSE review_notes
+                               END
+                           WHERE id = ? AND status = 'pendiente'""",
+                        (
+                            rule,
+                            stamp,
+                            (
+                                "Auto-aprobado por regla automática "
+                                f"({AUTO_APPROVE_RULE_VERSION}, confianza >= "
+                                f"{min_confidence}); revisable por una persona."
+                            ),
+                            record_id,
+                        ),
+                    )
+                    if cursor.rowcount:
+                        approved_ids.append(record_id)
+                else:
+                    reason_text = "No auto-aprobado: " + "; ".join(reasons)
+                    conn.execute(
+                        """UPDATE evidence_records
+                           SET auto_approved = 0, auto_rule = ?,
+                               review_notes = CASE
+                                 WHEN TRIM(review_notes) = '' THEN ?
+                                 ELSE review_notes
+                               END
+                           WHERE id = ? AND status = 'pendiente'""",
+                        (reason_text[:1000], reason_text[:2000], record_id),
+                    )
+                    rejected_details.append(f"#{record_id}: {reason_text}")
+            detail = (
+                f"documento {document_id}: {len(approved_ids)} auto-aprobado(s), "
+                f"{evaluated - len(approved_ids)} pendiente(s) · "
+                f"confianza>={min_confidence} · {AUTO_APPROVE_RULE_VERSION}"
+            )
+            if rejected_details:
+                detail += " · motivos: " + " | ".join(rejected_details)
+            conn.execute(
+                """INSERT INTO audit_log
+                   (user_id, action, entity, entity_id, detail, ip, created_at)
+                   VALUES (NULL, 'evidence.auto_approve', 'evidencia', ?, ?, '', ?)""",
+                (document_id, detail[:1000], stamp),
+            )
+        pending_after = conn.execute(
+            """SELECT COUNT(*) AS n FROM evidence_records
+               WHERE document_id = ? AND status = 'pendiente'""",
+            (document_id,),
+        ).fetchone()["n"]
+    result["evaluated"] = evaluated
+    result["approved"] = len(approved_ids)
+    result["approved_ids"] = approved_ids
+    result["pending"] = int(pending_after or 0)
+    if evaluated:
+        after_progress = evidence_progress(settings)
+        result["threshold_crossed"] = bool(
+            not before_progress.get("meets_thresholds")
+            and after_progress.get("meets_thresholds")
+        )
+        result["progress"] = after_progress
+    return result
+
+
 # ----------------------------------------------------------------- manager
 class EvidenceManager:
     """Cola de extracción en segundo plano con estado persistido en SQLite."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        # Lo asigna create_app() para programar un entrenamiento al cruzar los
+        # umbrales 20/10 sin bloquear la extracción ni solaparse con otro.
+        self.training_manager: Any = None
         self._task: asyncio.Task[Any] | None = None
         self._auto_task: asyncio.Task[Any] | None = None
         self._running = False
@@ -1400,6 +1659,45 @@ class EvidenceManager:
                 )
         except Exception:  # noqa: BLE001 - la auditoría no debe tumbar la cola
             log.warning("No se pudo auditar %s para %s", action, entity_id)
+
+    def maybe_schedule_training(self, auto_result: dict[str, Any] | None) -> str | None:
+        """Si la auto-aprobación cruzó 20/10, lanza un entrenamiento no bloqueante.
+
+        Respeta los guardrails existentes: no cambia umbrales ni promoción. Si
+        ya hay una corrida en curso o faltan dependencias, no hace nada.
+        """
+        if not auto_result or not auto_result.get("threshold_crossed"):
+            return None
+        if not (self.settings.model_autotrain and self.settings.model_evidence):
+            return None
+        manager = self.training_manager
+        if manager is None or getattr(manager, "running", False):
+            return None
+        from .training import TrainingBusyError, TrainingUnavailableError
+
+        try:
+            run_id = manager.start(trigger="evidence", user_id=None)
+        except (TrainingBusyError, TrainingUnavailableError):
+            return None
+        except Exception:  # noqa: BLE001 - no tumbar la extracción
+            log.exception("No se pudo programar el entrenamiento tras auto-aprobación")
+            return None
+        try:
+            with db(self.settings) as conn:
+                conn.execute(
+                    """INSERT INTO audit_log
+                       (user_id, action, entity, entity_id, detail, ip, created_at)
+                       VALUES (NULL, 'model.train', 'modelo', ?, ?, '', ?)""",
+                    (
+                        run_id,
+                        "Reentrenamiento automático al cruzar los umbrales "
+                        "20/10 con evidencia auto-aprobada (guardrails intactos).",
+                        now_iso(),
+                    ),
+                )
+        except Exception:  # noqa: BLE001
+            log.warning("No se pudo auditar el entrenamiento automático %s", run_id)
+        return run_id
 
     def start(
         self,
@@ -1450,6 +1748,7 @@ class EvidenceManager:
     ) -> None:
         processed = 0
         records_created = 0
+        records_auto_approved = 0
         errors = 0
         skipped = 0
         final_status = "ok"
@@ -1474,20 +1773,27 @@ class EvidenceManager:
                     created, replaced = save_extraction(
                         self.settings, document_id, result
                     )
+                    auto_result = auto_approve_pending_records(
+                        self.settings, document_id
+                    )
                     finish_document_success(
                         self.settings, document_id, created=created, model=result.model
                     )
                     processed += 1
                     records_created += created
+                    auto_count = int(auto_result.get("approved", 0))
+                    records_auto_approved += auto_count
                     self._audit_run(
                         user_id,
                         ip,
                         "evidence.extract",
                         document_id,
-                        f"{created} pendiente(s), {replaced} pendiente(s) reemplazado(s) · "
+                        f"{created} registro(s) creado(s), {auto_count} auto-aprobado(s), "
+                        f"{replaced} pendiente(s) reemplazado(s) · "
                         f"modelo {result.model or '—'} · {doc.get('filename', '')} · "
                         f"trigger={trigger}",
                     )
+                    self.maybe_schedule_training(auto_result)
                 except asyncio.CancelledError:
                     finish_document_error(
                         self.settings,
@@ -1558,7 +1864,8 @@ class EvidenceManager:
             if not final_message:
                 final_message = (
                     f"{processed} documento(s) procesado(s), "
-                    f"{records_created} registro(s) pendiente(s), "
+                    f"{records_created} registro(s) creado(s), "
+                    f"{records_auto_approved} auto-aprobado(s), "
                     f"{errors} error(es), {skipped} omitido(s)."
                 )
             try:

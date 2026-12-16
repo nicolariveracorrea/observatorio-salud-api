@@ -132,10 +132,21 @@ class Settings:
     bot_max_items: int = field(default_factory=lambda: _env_int("OBS_BOT_MAX_ITEMS", 8))
     bot_autorun: bool = field(default_factory=lambda: _env_bool("OBS_BOT_AUTORUN", True))
     # Extracción automática de evidencia documental (papers/hallazgos ya
-    # guardados en Documentos). No aprueba nada: solo deja registros pendientes.
+    # guardados en Documentos). Con la auto-aprobación desactivada (default
+    # seguro del código) solo deja registros pendientes de revisión humana.
     evidence_autorun: bool = field(default_factory=lambda: _env_bool("OBS_EVIDENCE_AUTORUN", True))
     evidence_interval_minutes: int = field(
         default_factory=lambda: _env_int("OBS_EVIDENCE_INTERVAL_MINUTES", 60)
+    )
+    # Auto-aprobación determinista y auditable de registros extraídos que
+    # cumplen TODAS las reglas. El código conserva 0 como default seguro; en
+    # render.yaml y .env.example se activa con 1. La revisión humana posterior
+    # sigue permitida y quitar el flag al rechazar/editar.
+    evidence_auto_approve: bool = field(
+        default_factory=lambda: _env_bool("OBS_EVIDENCE_AUTO_APPROVE", False)
+    )
+    evidence_auto_approve_min_confidence: int = field(
+        default_factory=lambda: _env_int("OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE", 80)
     )
     model_autotrain: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_AUTOTRAIN", True))
     model_autopromote: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_AUTOPROMOTE", True))
@@ -202,6 +213,9 @@ class Settings:
         self.bot_interval_hours = self.bot_interval_minutes / 60
         self.bot_max_items = max(1, min(int(self.bot_max_items), 30))
         self.evidence_interval_minutes = max(1, int(self.evidence_interval_minutes))
+        self.evidence_auto_approve_min_confidence = max(
+            0, min(100, int(self.evidence_auto_approve_min_confidence))
+        )
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

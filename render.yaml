@@ -35,11 +35,18 @@ services:
       - key: OBS_BOT_AUTORUN
         value: "1"
       # Extracción automática de evidencia de papers/hallazgos en Documentos.
-      # Crea registros pendientes; nunca aprueba sin revisión humana.
+      # Crea registros pendientes y, con la auto-aprobación activa, aprueba
+      # solo los que cumplen TODAS las reglas deterministas (confianza mínima,
+      # departamento peruano, año 2014-2025, campos completos y dirección
+      # válida). El resto queda pendiente con motivo y revisable por personas.
       - key: OBS_EVIDENCE_AUTORUN
         value: "1"
       - key: OBS_EVIDENCE_INTERVAL_MINUTES
         value: "60"
+      - key: OBS_EVIDENCE_AUTO_APPROVE
+        value: "1"
+      - key: OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE
+        value: "80"
       # Reentrenamiento automático con el panel estructurado versionado.
       - key: OBS_MODEL_AUTOTRAIN
         value: "1"

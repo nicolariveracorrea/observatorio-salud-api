@@ -54,7 +54,12 @@ from .evidence import (
     EvidenceUnsupportedError,
     EvidenceManager,
     SUPPORTED_SUFFIXES,
+    AUTO_APPROVE_RULE_VERSION,
+    AUTO_APPROVE_YEAR_MAX,
+    AUTO_APPROVE_YEAR_MIN,
+    approval_counts as evidence_approval_counts,
     approve_pending_bulk as approve_evidence_bulk,
+    auto_approve_pending_records as auto_approve_evidence_records,
     claim_document as claim_evidence_document,
     counts as evidence_counts,
     document_state_counts as evidence_document_counts,
@@ -372,6 +377,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     bot_manager = BotManager(settings)
     training_manager = TrainingManager(settings)
     evidence_manager = EvidenceManager(settings)
+    evidence_manager.training_manager = training_manager
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -481,6 +487,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "radar_interval_minutes": settings.bot_interval_minutes,
             "evidence_autorun": bool(settings.evidence_autorun),
             "evidence_interval_minutes": settings.evidence_interval_minutes,
+            "evidence_auto_approve": bool(settings.evidence_auto_approve),
+            "evidence_auto_approve_min_confidence": int(
+                settings.evidence_auto_approve_min_confidence
+            ),
+            "evidence_auto_approve_rule": AUTO_APPROVE_RULE_VERSION,
             "model_evidence_enabled": bool(settings.model_evidence),
             "time": _now(),
         }
@@ -593,8 +604,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "errors": conn.execute("SELECT COUNT(*) AS n FROM dataset_errors").fetchone()["n"],
             }
             evidence = evidence_counts(settings)
+            approvals = evidence_approval_counts(settings)
             counts["evidence_pending"] = evidence["pendiente"]
             counts["evidence_approved"] = evidence["aprobado"]
+            counts["evidence_approved_auto"] = approvals["auto_approved"]
+            counts["evidence_approved_manual"] = approvals["manual_approved"]
             doc_evidence = evidence_document_counts(settings)
             counts["evidence_documents_pending"] = doc_evidence["queued_for_extraction"]
             counts["evidence_documents_errors"] = doc_evidence["error"]
@@ -1084,10 +1098,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             raise
 
         created, replaced = save_evidence_extraction(settings, document_id, result)
+        auto_result = auto_approve_evidence_records(settings, document_id)
         finish_evidence_document_success(
             settings, document_id, created=created, model=result.model
         )
-        if created:
+        auto_approved = int(auto_result.get("approved", 0))
+        if created and auto_approved:
+            message = (
+                f"{created} registro(s) creado(s): {auto_approved} auto-aprobado(s) por "
+                "regla automática y el resto pendiente de revisión humana. "
+                "La auto-aprobación es revisable y solo la evidencia aprobada puede usarse."
+            )
+        elif created:
             message = (
                 f"{created} registro(s) pendiente(s) de revisión. "
                 "La extracción es automática; solo la evidencia aprobada puede usarse."
@@ -1104,16 +1126,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 "evidence.extract",
                 "documento",
                 document_id,
-                f"{created} pendiente(s), {replaced} pendiente(s) reemplazado(s) · "
+                f"{created} registro(s) creado(s), {auto_approved} auto-aprobado(s), "
+                f"{replaced} pendiente(s) reemplazado(s) · "
                 f"modelo {result.model or '—'} · {document['filename']}",
                 _client_ip(request),
             )
+        manager.maybe_schedule_training(auto_result)
+        if created and auto_approved:
+            status_value = "aprobado" if auto_result.get("pending") == 0 else "pendiente"
+        else:
+            status_value = "pendiente" if created else "sin_registros"
         return {
             "document_id": document_id,
             "created": created,
+            "auto_approved": auto_approved,
+            "auto_approve_pending": int(auto_result.get("pending", 0)),
+            "auto_approve": auto_result,
             "replaced_pending": replaced,
             "model": result.model,
-            "status": "pendiente" if created else "sin_registros",
+            "status": status_value,
             "message": message,
             "warnings": list(result.warnings),
             "extracted_chars": result.extracted_chars,
@@ -1130,6 +1161,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         manager: EvidenceManager = request.app.state.evidence
         return {
             "records": evidence_counts(settings),
+            "approvals": evidence_approval_counts(settings),
             "documents": evidence_document_counts(settings),
             "run": latest_evidence_run(settings),
             "running": manager.running,
@@ -1137,6 +1169,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "autorun": bool(settings.evidence_autorun),
             "interval_minutes": settings.evidence_interval_minutes,
             "next_run": manager.next_run_at(),
+            "evidence_auto_approve": bool(settings.evidence_auto_approve),
+            "evidence_auto_approve_min_confidence": int(
+                settings.evidence_auto_approve_min_confidence
+            ),
+            "auto_approve": {
+                "enabled": bool(settings.evidence_auto_approve),
+                "min_confidence": int(settings.evidence_auto_approve_min_confidence),
+                "rule": AUTO_APPROVE_RULE_VERSION,
+                "year_min": AUTO_APPROVE_YEAR_MIN,
+                "year_max": AUTO_APPROVE_YEAR_MAX,
+            },
             "model": evidence_progress(settings),
             "nvidia_configured": bool(settings.nvidia_api_key),
         }
@@ -1189,7 +1232,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "pending": documents["queued_for_extraction"],
             "message": (
                 "Extracción de evidencia iniciada en segundo plano. "
-                "Solo se crean registros pendientes de revisión humana."
+                "Si la auto-aprobación está activa, solo los registros que cumplen "
+                "todas las reglas pasan a aprobados; el resto queda pendiente con motivo "
+                "y es revisable por personas."
             ),
         }
 
@@ -1266,12 +1311,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         status: str = Query("", max_length=20),
         territory: str = Query("", max_length=120),
         document_id: str = Query("", max_length=80),
+        auto_approved: str = Query("", max_length=1),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
     ):
         _current_user(request, authorization)
         if status and status not in EVIDENCE_STATUSES:
             raise HTTPException(status_code=422, detail="Estado de evidencia no válido.")
+        if auto_approved not in {"", "0", "1"}:
+            raise HTTPException(
+                status_code=422,
+                detail="Filtro auto_approved no válido: usa 1 (automáticos) o 0 (manuales).",
+            )
         territory_value = ""
         if territory.strip():
             territory_value = normalize_evidence_territory(territory)
@@ -1280,6 +1331,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             status=status,
             territory=territory_value,
             document_id=document_id,
+            auto_approved=auto_approved,
             limit=limit,
             offset=offset,
         )
@@ -1373,6 +1425,12 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Registro de evidencia no encontrado.")
         detail = (
             f"{current['status']}→{updated['status']} · "
+            + (
+                f"auto_aprobado {int(bool(current.get('auto_approved')))}→"
+                f"{int(bool(updated.get('auto_approved')))} · "
+                if bool(current.get("auto_approved")) != bool(updated.get("auto_approved"))
+                else ""
+            )
             + (", ".join(sorted(changes)) or "sin cambios")
         )
         with db(settings) as conn:

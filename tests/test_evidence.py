@@ -17,7 +17,10 @@ from app.config import Settings
 from app.db import db, init_db, now_iso, seed_admin
 from app.evidence import (
     EvidenceManager,
+    approval_counts,
+    auto_approve_pending_records,
     claim_document,
+    evaluate_auto_approval,
     finish_document_error,
     finish_document_success,
     normalize_record,
@@ -776,7 +779,7 @@ def test_init_db_migrates_existing_database_additively(tmp_path: Path):
     with db(settings) as conn:
         assert conn.execute("SELECT text FROM legacy_note").fetchone()["text"] == "conservar"
         assert conn.execute("SELECT COUNT(*) AS n FROM evidence_records").fetchone()["n"] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
 
 def test_init_db_creates_evidence_table(tmp_path: Path):
@@ -799,8 +802,10 @@ def test_init_db_creates_evidence_table(tmp_path: Path):
         "reviewed_by",
         "reviewed_at",
         "review_notes",
+        "auto_approved",
+        "auto_rule",
     } <= columns
-    assert version == 4
+    assert version == 5
     with db(settings) as conn:
         state_tables = {
             row["name"]
@@ -1343,3 +1348,495 @@ def test_evidence_progress_and_model_status(tmp_path: Path):
         assert summary["used"] is False
         assert summary["thresholds"]["min_records"] == EVIDENCE_MIN_RECORDS
         assert summary["thresholds"]["min_territories"] == EVIDENCE_MIN_TERRITORIES
+
+
+# --------------------------------------------------- auto-aprobación v25
+def test_auto_approve_config_defaults_and_env(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("OBS_EVIDENCE_AUTO_APPROVE", raising=False)
+    monkeypatch.delenv("OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE", raising=False)
+    defaults = Settings(
+        env="test", data_dir=tmp_path / "d1", admin_password="clave12345",
+        bot_enabled=False, bot_autorun=False, evidence_autorun=False,
+        model_autotrain=False,
+    )
+    assert defaults.evidence_auto_approve is False
+    assert defaults.evidence_auto_approve_min_confidence == 80
+
+    monkeypatch.setenv("OBS_EVIDENCE_AUTO_APPROVE", "1")
+    monkeypatch.setenv("OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE", "75")
+    custom = Settings(
+        env="test", data_dir=tmp_path / "d2", admin_password="clave12345",
+        bot_enabled=False, bot_autorun=False, evidence_autorun=False,
+        model_autotrain=False,
+    )
+    assert custom.evidence_auto_approve is True
+    assert custom.evidence_auto_approve_min_confidence == 75
+
+
+def test_auto_approve_high_confidence_audit_and_status(
+    tmp_path: Path, fake_nvidia
+):
+    settings = make_settings(tmp_path, evidence_auto_approve=True)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        public_health = client.get("/api/health").json()
+        assert public_health["evidence_auto_approve"] is True
+        assert public_health["evidence_auto_approve_min_confidence"] == 80
+
+        headers = admin_headers(client)
+        uploaded = upload_document(
+            client,
+            headers,
+            content=("Estudio ecológico en Loreto y Lima sobre ambiente y salud. " * 6).encode(),
+        )
+        document_id = uploaded.json()["id"]
+        fake_nvidia.append(fake_payload(sample_records()))
+        response = client.post(
+            f"/api/documents/{document_id}/extract-evidence", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["created"] == 2
+        assert body["auto_approved"] == 1
+        assert body["auto_approve_pending"] == 1
+        assert "auto-aprobado" in body["message"]
+
+        listed = client.get("/api/evidence", headers=headers).json()
+        assert listed["total"] == 2
+        assert listed["counts"] == {"pendiente": 1, "aprobado": 1, "rechazado": 0}
+        assert listed["approvals"] == {
+            "approved_total": 1, "auto_approved": 1, "manual_approved": 0,
+        }
+        by_quote = {item["quote"]: item for item in listed["items"]}
+        approved = by_quote[sample_records()[0]["quote"]]
+        pending = by_quote[sample_records()[1]["quote"]]
+        assert approved["status"] == "aprobado"
+        assert approved["auto_approved"] is True
+        assert "auto-v1" in approved["auto_rule"]
+        assert "confidence>=80" in approved["auto_rule"]
+        assert approved["reviewed_by"] is None
+        assert approved["reviewer_name"] in ("", None)
+        assert approved["reviewed_at"]
+        assert "Auto-aprobado" in approved["review_notes"]
+
+        assert pending["status"] == "pendiente"
+        assert pending["auto_approved"] is False
+        assert "confianza 55 < 80" in pending["auto_rule"]
+        assert "No auto-aprobado" in pending["review_notes"]
+
+        auto_filter = client.get(
+            "/api/evidence", headers=headers, params={"auto_approved": "1"}
+        ).json()
+        assert auto_filter["total"] == 1
+        assert auto_filter["items"][0]["id"] == approved["id"]
+        manual_filter = client.get(
+            "/api/evidence", headers=headers,
+            params={"status": "pendiente", "auto_approved": "0"},
+        ).json()
+        assert manual_filter["total"] == 1
+        assert (
+            client.get(
+                "/api/evidence", headers=headers, params={"auto_approved": "x"}
+            ).status_code
+            == 422
+        )
+
+        status = client.get("/api/evidence/status", headers=headers).json()
+        assert status["evidence_auto_approve"] is True
+        assert status["evidence_auto_approve_min_confidence"] == 80
+        assert status["auto_approve"]["enabled"] is True
+        assert status["auto_approve"]["min_confidence"] == 80
+        assert status["auto_approve"]["rule"] == "auto-v1"
+        assert status["auto_approve"]["year_min"] == 2014
+        assert status["auto_approve"]["year_max"] == 2025
+        assert status["approvals"] == {
+            "approved_total": 1, "auto_approved": 1, "manual_approved": 0,
+        }
+        assert status["model"]["auto_approved_records"] == 1
+        assert status["model"]["manual_approved_records"] == 0
+        assert status["model"]["auto_approve_enabled"] is True
+
+        with db(settings) as conn:
+            audits = conn.execute(
+                "SELECT * FROM audit_log WHERE action = 'evidence.auto_approve'"
+            ).fetchall()
+        assert len(audits) == 1
+        assert audits[0]["user_id"] is None
+        assert "1 auto-aprobado" in audits[0]["detail"]
+        assert "1 pendiente" in audits[0]["detail"]
+        assert audits[0]["entity_id"] == document_id
+
+
+def test_auto_approve_rejects_incomplete_low_confidence_and_invalid_fields(
+    tmp_path: Path, fake_nvidia
+):
+    settings = make_settings(tmp_path, evidence_auto_approve=True)
+    app = create_app(settings)
+
+    def record(**overrides):
+        base = {
+            "territory": "Piura",
+            "year": 2020,
+            "study_type": "ecológico",
+            "exposure": "PM2.5",
+            "outcome": "mortalidad",
+            "effect_direction": "aumenta",
+            "key_finding": "Hallazgo de prueba.",
+            "quote": "Cita textual breve.",
+            "confidence": 90,
+        }
+        base.update(overrides)
+        return base
+
+    payload = [
+        record(territory="Piura", confidence=79, quote="Cita baja confianza."),
+        record(territory="Global", quote="Cita territorio inválido."),
+        record(territory="Cusco", year=2030, quote="Cita año inválido."),
+        record(territory="Ica", effect_direction="mixto", quote="Cita dirección inválida."),
+        record(territory="Pasco", quote="", key_finding="Hallazgo sin cita."),
+        record(territory="Tacna", confidence=None, quote="Cita confianza ausente."),
+        record(territory="Lambayeque", confidence="alta", quote="Cita confianza texto."),
+        record(territory="Ancash", confidence=95, quote="Cita válida sin tilde."),
+    ]
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        uploaded = upload_document(
+            client, headers,
+            content=("Estudio territorial sobre ambiente y salud. " * 6).encode(),
+        )
+        document_id = uploaded.json()["id"]
+        fake_nvidia.append(fake_payload(payload))
+        response = client.post(
+            f"/api/documents/{document_id}/extract-evidence", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["created"] == 8
+        assert body["auto_approved"] == 1
+        assert body["auto_approve_pending"] == 7
+        items = client.get("/api/evidence", headers=headers).json()["items"]
+        by_quote = {
+            (item["quote"] or item["key_finding"]): item for item in items
+        }
+        assert len(items) == 8
+
+        approved = by_quote["Cita válida sin tilde."]
+        assert approved["status"] == "aprobado"
+        assert approved["auto_approved"] is True
+        assert approved["territory"] == "Áncash"
+
+        checks = {
+            "Cita baja confianza.": "confianza 79 < 80",
+            "Cita territorio inválido.": "territorio no resuelto",
+            "Cita año inválido.": "año fuera de 2014–2025",
+            "Cita dirección inválida.": "dirección no válida",
+            "Hallazgo sin cita.": "campos vacíos: quote",
+            "Cita confianza ausente.": "confianza ausente",
+            "Cita confianza texto.": "confianza ausente",
+        }
+        for quote, reason in checks.items():
+            item = by_quote[quote]
+            assert item["status"] == "pendiente", (quote, item)
+            assert item["auto_approved"] is False
+            assert reason in item["auto_rule"], (quote, item["auto_rule"])
+            assert "No auto-aprobado" in item["review_notes"]
+
+    # Con umbral 0, una confianza ausente sigue sin auto-aprobarse.
+    missing = normalize_record(record(confidence=None))
+    assert missing is not None and missing["_confidence_valid"] is False
+    ok, reasons = evaluate_auto_approval(
+        {**missing, "raw_json": json.dumps({"confidence_valid": False})}, 0
+    )
+    assert ok is False
+    assert any("confianza ausente" in r for r in reasons)
+    explicit_zero = normalize_record(record(confidence=0))
+    assert explicit_zero is not None and explicit_zero["_confidence_valid"] is True
+    ok_zero, _ = evaluate_auto_approval(
+        {**explicit_zero, "raw_json": json.dumps({"confidence_valid": True})}, 0
+    )
+    assert ok_zero is True
+
+
+def test_auto_approve_idempotent_and_human_review_updates_flag(
+    tmp_path: Path, fake_nvidia
+):
+    settings = make_settings(tmp_path, evidence_auto_approve=True)
+    app = create_app(settings)
+    first = {
+        **sample_records()[0],
+        "territory": "Loreto",
+        "quote": "Cita alta uno.",
+        "key_finding": "Hallazgo alto uno.",
+        "confidence": 90,
+    }
+    second = {
+        **sample_records()[0],
+        "territory": "Lima",
+        "year": 2022,
+        "quote": "Cita alta dos.",
+        "key_finding": "Hallazgo alto dos.",
+        "confidence": 88,
+    }
+    low = {
+        **sample_records()[0],
+        "territory": "Piura",
+        "year": 2020,
+        "quote": "Cita baja tres.",
+        "key_finding": "Hallazgo baja tres.",
+        "confidence": 40,
+    }
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        uploaded = upload_document(
+            client, headers,
+            content=("Estudio territorial sobre ambiente y salud. " * 6).encode(),
+        )
+        document_id = uploaded.json()["id"]
+        fake_nvidia.append(fake_payload([first, second, low]))
+        response = client.post(
+            f"/api/documents/{document_id}/extract-evidence", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["auto_approved"] == 2
+
+        again = auto_approve_pending_records(settings, document_id)
+        assert again["evaluated"] == 0
+        assert again["approved"] == 0
+        assert again["pending"] == 1
+        with db(settings) as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'evidence.auto_approve'"
+                ).fetchone()["n"]
+                == 1
+            )
+
+        items = {
+            item["quote"]: item
+            for item in client.get("/api/evidence", headers=headers).json()["items"]
+        }
+        high_one = items["Cita alta uno."]
+        high_two = items["Cita alta dos."]
+        assert high_one["auto_approved"] is True
+        assert high_two["auto_approved"] is True
+
+        rejected = client.patch(
+            f"/api/evidence/{high_one['id']}",
+            headers=headers,
+            json={"status": "rechazado", "review_notes": "Rechazado tras revisar el PDF."},
+        )
+        assert rejected.status_code == 200, rejected.text
+        body = rejected.json()
+        assert body["status"] == "rechazado"
+        assert body["auto_approved"] is False
+        assert body["auto_rule"] == ""
+        assert body["reviewed_by"] is not None
+        assert body["reviewer_name"] == "Admin de prueba"
+
+        edited = client.patch(
+            f"/api/evidence/{high_two['id']}",
+            headers=headers,
+            json={"quote": "Cita corregida por revisión humana."},
+        )
+        assert edited.status_code == 200, edited.text
+        body = edited.json()
+        assert body["status"] == "pendiente"
+        assert body["auto_approved"] is False
+        assert body["auto_rule"] == ""
+        assert body["reviewed_by"] is None
+        assert body["reviewed_at"] is None
+
+        manual = client.patch(
+            f"/api/evidence/{high_two['id']}",
+            headers=headers,
+            json={"status": "aprobado", "review_notes": "Aprobado manualmente."},
+        )
+        assert manual.status_code == 200, manual.text
+        body = manual.json()
+        assert body["status"] == "aprobado"
+        assert body["auto_approved"] is False
+        assert body["reviewer_name"] == "Admin de prueba"
+        assert approval_counts(settings) == {
+            "approved_total": 1, "auto_approved": 0, "manual_approved": 1,
+        }
+        audit = client.get("/api/audit", headers=headers).json()["items"]
+        review_events = [item for item in audit if item["action"] == "evidence.review"]
+        assert any("auto_aprobado 1→0" in item["detail"] for item in review_events)
+
+
+def test_batch_upload_auto_approval_and_run_message(tmp_path: Path, fake_nvidia):
+    settings = make_settings(tmp_path, evidence_auto_approve=True, evidence_autorun=True)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        fake_nvidia.append(fake_payload(sample_records()))
+        uploaded = upload_document(
+            client, headers,
+            content=("Estudio ecológico en Loreto y Lima sobre ambiente y salud. " * 6).encode(),
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        status = wait_evidence_idle(client, headers)
+        run = status["run"]
+        assert run["trigger"] == "upload"
+        assert run["status"] == "ok"
+        assert run["records_created"] == 2
+        assert "auto-aprobado" in run["message"]
+        assert status["records"] == {"pendiente": 1, "aprobado": 1, "rechazado": 0}
+        assert status["approvals"]["auto_approved"] == 1
+        listed = client.get("/api/evidence", headers=headers).json()
+        statuses = sorted(item["status"] for item in listed["items"])
+        assert statuses == ["aprobado", "pendiente"]
+
+
+def test_evidence_feature_uses_auto_approved_records(tmp_path: Path):
+    settings = make_settings(
+        tmp_path, model_evidence=True, evidence_auto_approve=True
+    )
+    records = [
+        {
+            "territory": f"{index % 10 + 1:02d}",
+            "year": 2021,
+            "effect_direction": "aumenta",
+            "confidence": 90,
+            "status": "pendiente",
+        }
+        for index in range(EVIDENCE_MIN_RECORDS)
+    ]
+    seed_evidence_rows(settings, records)
+    result = auto_approve_pending_records(settings, "doc_seed")
+    assert result["evaluated"] == EVIDENCE_MIN_RECORDS
+    assert result["approved"] == EVIDENCE_MIN_RECORDS
+    assert result["pending"] == 0
+    assert result["threshold_crossed"] is True
+    assert approval_counts(settings) == {
+        "approved_total": EVIDENCE_MIN_RECORDS,
+        "auto_approved": EVIDENCE_MIN_RECORDS,
+        "manual_approved": 0,
+    }
+    feature = build_evidence_feature(settings)
+    assert feature.used is True, feature.reason
+    assert feature.approved_records == EVIDENCE_MIN_RECORDS
+    assert set(feature.available) == {(code, 2021) for code in range(1, 11)}
+    progress = evidence_progress(settings)
+    assert progress["auto_approved_records"] == EVIDENCE_MIN_RECORDS
+    assert progress["manual_approved_records"] == 0
+    assert progress["meets_thresholds"] is True
+
+
+def test_auto_approval_threshold_crossing_schedules_training_without_blocking(
+    tmp_path: Path, monkeypatch, fake_nvidia
+):
+    settings = make_settings(
+        tmp_path,
+        model_evidence=True,
+        evidence_auto_approve=True,
+        model_autotrain=False,
+        model_autopromote=False,
+    )
+    seed_evidence_rows(
+        settings,
+        [
+            {
+                "territory": f"{index % 9 + 1:02d}",
+                "year": 2021,
+                "effect_direction": "aumenta",
+                "confidence": 80,
+            }
+            for index in range(EVIDENCE_MIN_RECORDS - 1)
+        ],
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        calls: list[tuple[str, object]] = []
+
+        def fake_start(trigger: str = "manual", user_id: int | None = None) -> str:
+            calls.append((trigger, user_id))
+            return "mdl_umbral_prueba"
+
+        monkeypatch.setattr(app.state.training, "start", fake_start)
+        settings.model_autotrain = True
+        uploaded = upload_document(
+            client, headers,
+            content=("Estudio territorial sobre ambiente y salud. " * 6).encode(),
+        )
+        document_id = uploaded.json()["id"]
+        high = {
+            **sample_records()[0],
+            "territory": "Huánuco",
+            "year": 2021,
+            "confidence": 95,
+            "quote": "Cita cruce umbral.",
+            "key_finding": "Hallazgo cruce umbral.",
+        }
+        fake_nvidia.append(fake_payload([high]))
+        response = client.post(
+            f"/api/documents/{document_id}/extract-evidence", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["auto_approved"] == 1
+        assert calls == [("evidence", None)]
+        with db(settings) as conn:
+            audit = conn.execute(
+                "SELECT * FROM audit_log WHERE action = 'model.train' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        assert audit is not None
+        assert audit["user_id"] is None
+        assert audit["entity_id"] == "mdl_umbral_prueba"
+
+
+def test_init_db_migrates_evidence_records_auto_columns(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    settings.ensure_dirs()
+    with sqlite3.connect(settings.db_path) as conn:
+        conn.execute(
+            """CREATE TABLE evidence_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id TEXT NOT NULL,
+                territory TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                study_type TEXT NOT NULL DEFAULT '',
+                exposure TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL DEFAULT '',
+                effect_direction TEXT NOT NULL DEFAULT 'no_especificado',
+                effect_size REAL,
+                effect_unit TEXT NOT NULL DEFAULT '',
+                ci_low REAL,
+                ci_high REAL,
+                population TEXT NOT NULL DEFAULT '',
+                key_finding TEXT NOT NULL DEFAULT '',
+                quote TEXT NOT NULL DEFAULT '',
+                confidence INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pendiente',
+                raw_json TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                reviewed_by INTEGER,
+                reviewed_at TEXT,
+                review_notes TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO evidence_records
+               (document_id, territory, year, effect_direction, exposure, outcome,
+                key_finding, quote, confidence, status, created_at, review_notes)
+               VALUES ('doc_legacy', 'Loreto', 2021, 'aumenta', 'PM2.5', 'mortalidad',
+                       'Hallazgo previo', 'Cita previa', 82, 'aprobado',
+                       '2026-01-01T00:00:00+00:00', 'revisión humana previa')"""
+        )
+        conn.execute("PRAGMA user_version = 4")
+    init_db(settings)
+    with db(settings) as conn:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(evidence_records)")
+        }
+        assert {"auto_approved", "auto_rule"} <= columns
+        row = conn.execute(
+            "SELECT * FROM evidence_records WHERE document_id = 'doc_legacy'"
+        ).fetchone()
+        assert row is not None
+        assert row["auto_approved"] == 0
+        assert row["auto_rule"] == ""
+        assert row["status"] == "aprobado"
+        assert row["review_notes"] == "revisión humana previa"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5

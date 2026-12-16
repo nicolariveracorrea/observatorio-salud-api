@@ -14,8 +14,10 @@ const state = {
   evidence: [],
   evidenceTotal: 0,
   evidenceCounts: { pendiente: 0, aprobado: 0, rechazado: 0 },
+  evidenceApprovals: { approved_total: 0, auto_approved: 0, manual_approved: 0 },
   evidenceStatus: "",
   evidenceTerritory: "",
+  evidenceOrigin: "",
   evidenceOffset: 0,
   evidenceSelected: new Set(),
   evidenceStatusData: null,
@@ -348,10 +350,10 @@ async function renderResumen() {
           <div class="mini-list">
             <div><span>Último conjunto de datos</span><b>${state.stats.last_dataset ? esc(state.stats.last_dataset.name) : "Sin cargas"}</b></div>
             <div><span>Último documento</span><b>${state.stats.last_document ? esc(state.stats.last_document.title) : "Sin documentos"}</b></div>
-            <div><span>Evidencia pendiente / aprobada</span><b>${fmtNum(c.evidence_pending || 0)} / ${fmtNum(c.evidence_approved || 0)}</b></div>
+            <div><span>Evidencia pendiente / aprobada</span><b>${fmtNum(c.evidence_pending || 0)} / ${fmtNum(c.evidence_approved || 0)} (${fmtNum(c.evidence_approved_auto || 0)} auto / ${fmtNum(c.evidence_approved_manual || 0)} manual)</b></div>
             <div><span>Errores de validación acumulados</span><b>${fmtNum(c.errors)}</b></div>
           </div>
-          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni disparan un reentrenamiento. La extracción de evidencia crea registros pendientes: solo la evidencia aprobada puede usarse, y solo si <code>OBS_MODEL_EVIDENCE</code> está activo y hay cobertura suficiente.</p>
+          <p class="note mt">Los documentos y las bases se guardan en el servidor con control de acceso. Las cargas no modifican el dashboard ni disparan un reentrenamiento. La extracción de evidencia crea registros pendientes; si <code>OBS_EVIDENCE_AUTO_APPROVE=1</code>, una regla determinista puede aprobar solo los que cumplen confianza mínima, departamento, año 2014–2025, campos completos y dirección válida, y el resto queda pendiente. Solo la evidencia aprobada puede usarse, y solo si <code>OBS_MODEL_EVIDENCE</code> está activo y hay cobertura suficiente (≥20 registros y ≥10 territorios).</p>
         </div>
       </div>
       <div class="card">
@@ -551,7 +553,7 @@ function bindDocForm() {
     try {
       const created = await api("/documents", { method: "POST", body: new FormData(form) });
       toast(created.evidence_status === "pendiente"
-        ? "Documento guardado y en cola de extracción automática. Solo crea evidencia pendiente de revisión."
+        ? "Documento guardado y en cola de extracción automática. Las reglas de auto-aprobación solo aplican a registros que cumplen todo; el resto queda pendiente y revisable."
         : "Documento guardado.", "ok");
       form.reset(); name.textContent = ""; state.docQuery = ""; $("#docSearch").value = "";
       await loadDocs(state.user.role === "admin", true);
@@ -629,7 +631,11 @@ async function extractEvidenceFromDoc(id, button) {
     const result = await api(`/documents/${id}/extract-evidence`, { method: "POST" });
     if (result.created) {
       const warning = result.warnings && result.warnings.length ? ` ${result.warnings.join(" ")}` : "";
-      toast(`${result.created} registro(s) pendiente(s). Revísalos en Evidencia.${warning}`, "ok");
+      const autoText = result.auto_approved
+        ? `${result.created} registro(s): ${result.auto_approved} auto-aprobado(s) por regla y ${result.auto_approve_pending || 0} pendiente(s).`
+        : `${result.created} registro(s) pendiente(s).`;
+      toast(`${autoText} Revísalos en Evidencia.${warning}`, "ok");
+      // La respuesta incluye el detalle de auto-aprobación cuando el backend lo tiene activo.
     } else {
       toast(result.message || "El documento no tiene evidencia estructurada extraíble.", "bad");
     }
@@ -649,7 +655,12 @@ async function extractEvidenceFromDoc(id, button) {
 function evidenceDocCountsText(data) {
   const docs = (data && data.documents) || {};
   const records = (data && data.records) || {};
-  return `Documentos: ${fmtNum(docs.total || 0)} · ${fmtNum(docs.processed || 0)} procesados · ${fmtNum(docs.pending || 0)} pendientes · ${fmtNum(docs.empty || 0)} sin registros · ${fmtNum(docs.error || 0)} con error · Registros: ${fmtNum(records.pendiente || 0)} pendientes / ${fmtNum(records.aprobado || 0)} aprobados`;
+  const approvals = (data && data.approvals) || {};
+  const auto = data && data.auto_approve;
+  const autoLabel = auto
+    ? (auto.enabled ? ` · auto-aprobación activa (confianza ≥ ${fmtNum(auto.min_confidence)})` : " · auto-aprobación desactivada")
+    : "";
+  return `Documentos: ${fmtNum(docs.total || 0)} · ${fmtNum(docs.processed || 0)} procesados · ${fmtNum(docs.pending || 0)} pendientes · ${fmtNum(docs.empty || 0)} sin registros · ${fmtNum(docs.error || 0)} con error · Registros: ${fmtNum(records.pendiente || 0)} pendientes / ${fmtNum(records.aprobado || 0)} aprobados (${fmtNum(approvals.auto_approved || 0)} auto / ${fmtNum(approvals.manual_approved || 0)} manual)${autoLabel}`;
 }
 
 function scheduleEvidencePolling(delay = 3000) {
@@ -692,6 +703,8 @@ function renderEvidenceStatus(data) {
   if (!badge || !sub || !body) return;
   const docs = data.documents || {};
   const records = data.records || {};
+  const approvals = data.approvals || {};
+  const auto = data.auto_approve || {};
   const model = data.model || {};
   const run = data.run || null;
   const running = Boolean(data.running || docs.processing > 0);
@@ -706,8 +719,11 @@ function renderEvidenceStatus(data) {
     ? `${run.status === "running" ? "En curso" : run.status === "ok" ? "Completada" : "Con error"} · origen ${run.trigger === "auto" ? "automático" : run.trigger === "upload" ? "subida" : run.trigger === "bot" ? "bot" : "manual"} · ${fmtDate(run.started_at, true)} · ${fmtNum(run.processed)}/${fmtNum(run.documents_total)} documentos · ${fmtNum(run.records_created)} registro(s) · ${fmtNum(run.errors_count)} error(es) · ${fmtNum(run.skipped)} omitido(s)${run.message ? ` · ${run.message}` : ""}`
     : "Todavía no hay ejecuciones de extracción registradas.";
   const modelText = model.enabled
-    ? `Modelo: ${model.meets_thresholds ? "umbrales alcanzados" : "umbral no alcanzado"} · ${fmtNum(model.approved_records)}/${fmtNum(model.required_records)} registros aprobados (faltan ${fmtNum(model.records_remaining)}) · ${fmtNum(model.territories)}/${fmtNum(model.required_territories)} territorios con evidencia utilizable (faltan ${fmtNum(model.territories_remaining)}). ${model.reason || ""}`
+    ? `Modelo: ${model.meets_thresholds ? "umbrales alcanzados" : "umbral no alcanzado"} · ${fmtNum(model.approved_records)}/${fmtNum(model.required_records)} registros aprobados (${fmtNum(model.auto_approved_records || 0)} auto / ${fmtNum(model.manual_approved_records || 0)} manual; faltan ${fmtNum(model.records_remaining)}) · ${fmtNum(model.territories)}/${fmtNum(model.required_territories)} territorios con evidencia utilizable (faltan ${fmtNum(model.territories_remaining)}). ${model.reason || ""}`
     : `Modelo: evidencia deshabilitada (OBS_MODEL_EVIDENCE=0). ${model.reason || ""}`;
+  const autoText = auto.enabled
+    ? `Auto-aprobación activa (regla ${auto.rule || "auto-v1"}, confianza ≥ ${fmtNum(auto.min_confidence)}; solo departamento peruano, año ${fmtNum(auto.year_min || 2014)}–${fmtNum(auto.year_max || 2025)}, campos completos y dirección aumenta/disminuye/sin_efecto). Aprobados: ${fmtNum(approvals.auto_approved || 0)} automáticos / ${fmtNum(approvals.manual_approved || 0)} manuales. Lo que no cumple queda pendiente con el motivo y puede revisarse o rechazarse después.`
+    : `Auto-aprobación desactivada (OBS_EVIDENCE_AUTO_APPROVE=0): todos los registros quedan pendientes de revisión humana. Aprobados manuales: ${fmtNum(approvals.manual_approved || 0)}.`;
   const nextText = data.autorun
     ? `Auto-run activo (cada ${fmtNum(data.interval_minutes)} min)${data.next_run ? ` · próxima revisión ${fmtDate(data.next_run, true)}` : ""}`
     : "Auto-run desactivado (OBS_EVIDENCE_AUTORUN=0); usa el botón o extrae por documento.";
@@ -718,12 +734,13 @@ function renderEvidenceStatus(data) {
       <div><small>Pendientes</small><b>${fmtNum(docs.pending || 0)}</b><span>${fmtNum(docs.retryable_errors || 0)} error(es) reintentable(s)</span></div>
       <div><small>Errores</small><b>${fmtNum(docs.error || 0)}</b><span>${fmtNum(docs.processing || 0)} en proceso</span></div>
       <div><small>Registros pendientes</small><b>${fmtNum(records.pendiente || 0)}</b><span>requieren revisión humana</span></div>
-      <div><small>Registros aprobados</small><b>${fmtNum(records.aprobado || 0)}</b><span>${fmtNum(records.rechazado || 0)} rechazados</span></div>
+      <div><small>Registros aprobados</small><b>${fmtNum(records.aprobado || 0)}</b><span>${fmtNum(approvals.auto_approved || 0)} auto · ${fmtNum(approvals.manual_approved || 0)} manual · ${fmtNum(records.rechazado || 0)} rechazados</span></div>
     </div>
     <div class="ev-batch-line"><b>Última ejecución:</b> ${esc(runText)}</div>
     <div class="ev-batch-line"><b>Programación:</b> ${esc(nextText)} · NVIDIA ${data.nvidia_configured ? "configurado" : "no configurado (la extracción devolverá 503)"}.</div>
+    <div class="ev-batch-line"><b>${esc(autoText)}</b></div>
     <div class="ev-batch-line"><b>${esc(modelText)}</b></div>
-    <p class="note mt">La extracción en lote solo crea registros <b>pendientes</b>; nunca aprueba. Un paper crudo no es una fila del modelo: la aprobación es humana y el modelo solo usa <code>evidence_score</code> si está habilitado y se alcanzan 20 registros aprobados en 10 territorios.</p>`;
+    <p class="note mt">La extracción crea registros y, si la auto-aprobación está activa, solo pasa a <b>aprobado</b> lo que cumple <b>todas</b> las reglas (no es aprobación a ciegas); el resto queda <b>pendiente</b> con el motivo. La revisión humana posterior sigue disponible y un paper crudo nunca es una fila del modelo: el modelo solo usa <code>evidence_score</code> si está habilitado y se alcanzan 20 registros aprobados en 10 territorios.</p>`;
   const button = $("#evExtractAll");
   if (button) {
     button.disabled = running;
@@ -811,16 +828,21 @@ async function renderEvidencia() {
     ["aprobado", "Aprobados"],
     ["rechazado", "Rechazados"],
   ].map(([value, label]) => `<option value="${value}" ${state.evidenceStatus === value ? "selected" : ""}>${label}</option>`).join("");
+  const originOptions = [
+    ["", "Todos los orígenes"],
+    ["1", "Auto-aprobados"],
+    ["0", "Aprobados manualmente / pendientes"],
+  ].map(([value, label]) => `<option value="${value}" ${state.evidenceOrigin === value ? "selected" : ""}>${label}</option>`).join("");
   $("#page").innerHTML = `
     <div class="page-head"><div><h2>Evidencia documental</h2>
-      <p>Registros extraídos automáticamente de papers e informes. La aprobación es humana y deja trazabilidad; el CSV exporta solo lo aprobado.</p></div>
+      <p>Registros extraídos automáticamente de papers e informes. La auto-aprobación, si está activa, solo aplica reglas auditables; el resto queda pendiente y todo es revisable o rechazable. El CSV exporta solo lo aprobado.</p></div>
       <div class="actions">
         <a class="btn ghost" href="#documentos">Ir a Documentos</a>
         ${canReview ? `<button class="btn" id="evExtractAll" type="button">Extraer evidencia de todos</button>` : ""}
         <button class="btn" id="evExport" type="button">Exportar aprobada (CSV)</button>
       </div>
     </div>
-    <div class="banner"><div class="b-ico">i</div><div><b>La extracción es automática y requiere revisión; solo la evidencia aprobada puede usarse. No entrena automáticamente.</b>Un paper crudo no es una fila del modelo: primero se extrae, luego una persona aprueba o rechaza.</div></div>
+    <div class="banner"><div class="b-ico">i</div><div><b>La extracción es automática; la auto-aprobación solo aplica reglas deterministas y auditables, y puede revisarse después. No entrena automáticamente.</b>Un paper crudo no es una fila del modelo: la regla solo marca aprobado si la confianza alcanza el mínimo, el territorio es un departamento peruano, el año está en 2014–2025, los campos están completos y la dirección es válida. Si falta algo, queda pendiente con el motivo.</div></div>
     <section class="card mb">
       <div class="card-head">
         <div><h3>Procesamiento automático de papers</h3><div class="sub" id="evBatchSub">Consultando estado…</div></div>
@@ -834,6 +856,7 @@ async function renderEvidencia() {
         <div class="ev-filters">
           <label class="ev-field">Estado<select id="evStatus">${statusOptions}</select></label>
           <label class="ev-field">Territorio<select id="evTerritory">${territoryOptions}</select></label>
+          <label class="ev-field">Origen<select id="evOrigin">${originOptions}</select></label>
           <button class="btn small" id="evRefresh" type="button">Actualizar</button>
         </div>
       </div>
@@ -848,7 +871,7 @@ async function renderEvidencia() {
         </div>` : ""}
         <div id="evList" class="evidence-list"><div class="empty"><b>Cargando…</b>Preparando los registros de evidencia.</div></div>
         <div class="actions mt"><button class="btn small" id="evMore" type="button" hidden>Ver más</button></div>
-        <p class="note mt">La confianza y la dirección del efecto son estimaciones del modelo y deben revisarse contra el documento. La aprobación en bloque exige confirmación explícita, solo afecta pendientes y queda en auditoría. Editar un registro aprobado exige una nueva revisión.</p>
+        <p class="note mt">La confianza y la dirección del efecto son estimaciones del modelo y deben revisarse contra el documento. Los registros con insignia <b>Auto-aprobado</b> pasaron una regla determinista (confianza mínima, departamento peruano, año 2014–2025, campos completos y dirección válida); no es aprobación a ciegas y se pueden rechazar o editar después. La aprobación en bloque exige confirmación explícita, solo afecta pendientes y queda en auditoría. Editar un registro aprobado exige una nueva revisión y retira el flag de auto-aprobación.</p>
       </div>
     </section>`;
   $("#evStatus").onchange = (event) => {
@@ -857,6 +880,10 @@ async function renderEvidencia() {
   };
   $("#evTerritory").onchange = (event) => {
     state.evidenceTerritory = event.target.value;
+    loadEvidence({ reset: true });
+  };
+  $("#evOrigin").onchange = (event) => {
+    state.evidenceOrigin = event.target.value;
     loadEvidence({ reset: true });
   };
   $("#evRefresh").onclick = async () => {
@@ -905,11 +932,13 @@ async function loadEvidence({ reset = false } = {}) {
   const params = new URLSearchParams();
   if (state.evidenceStatus) params.set("status", state.evidenceStatus);
   if (state.evidenceTerritory) params.set("territory", state.evidenceTerritory);
+  if (state.evidenceOrigin) params.set("auto_approved", state.evidenceOrigin);
   params.set("limit", "50");
   params.set("offset", String(state.evidenceOffset));
   try {
     const data = await api("/evidence?" + params.toString());
     state.evidenceCounts = data.counts || state.evidenceCounts;
+    state.evidenceApprovals = data.approvals || state.evidenceApprovals;
     state.evidenceTotal = data.total;
     state.evidence = reset ? data.items : state.evidence.concat(data.items);
     state.evidenceOffset = state.evidence.length;
@@ -923,7 +952,8 @@ function renderEvidenceList() {
   const list = $("#evList");
   if (!list) return;
   const counts = state.evidenceCounts || {};
-  $("#evCount").textContent = `${fmtNum(state.evidenceTotal)} registro(s) con este filtro · Total: ${fmtNum(counts.pendiente || 0)} pendientes · ${fmtNum(counts.aprobado || 0)} aprobados · ${fmtNum(counts.rechazado || 0)} rechazados`;
+  const approvals = state.evidenceApprovals || {};
+  $("#evCount").textContent = `${fmtNum(state.evidenceTotal)} registro(s) con este filtro · Total: ${fmtNum(counts.pendiente || 0)} pendientes · ${fmtNum(counts.aprobado || 0)} aprobados (${fmtNum(approvals.auto_approved || 0)} auto / ${fmtNum(approvals.manual_approved || 0)} manual) · ${fmtNum(counts.rechazado || 0)} rechazados`;
   const more = $("#evMore");
   if (more) {
     const remaining = Math.max(0, state.evidenceTotal - state.evidence.length);
@@ -1050,11 +1080,20 @@ function evidenceCard(item) {
     evidenceDirectionLabel(item.effect_direction),
   ].filter(Boolean).map(esc).join(" · ");
   const selectable = canReview && item.status === "pendiente";
+  const autoBadge = item.auto_approved && item.status === "aprobado"
+    ? `<span class="badge info" title="${esc(item.auto_rule || "Aprobado por regla automática determinista")}">Auto-aprobado</span>`
+    : "";
+  const autoNote = item.auto_rule
+    ? (item.auto_approved
+      ? `<div class="note">Auto-aprobado por regla automática (revisable por una persona). ${esc(item.auto_rule)}</div>`
+      : (item.status === "pendiente" ? `<div class="note">${esc(item.auto_rule)}</div>` : ""))
+    : "";
   return `<article class="evidence-card">
     <div class="evidence-top">
       <div class="evidence-source">
         ${selectable ? `<input type="checkbox" class="ev-select" data-ev-select="${item.id}" aria-label="Seleccionar registro ${item.id}" ${state.evidenceSelected.has(String(item.id)) ? "checked" : ""}>` : ""}
         <span class="badge ${evidenceStatusClass(item.status)}">${esc(evidenceStatusLabel(item.status))}</span>
+        ${autoBadge}
         <span class="evidence-doc">${esc(item.document_title || "Documento")}${item.document_year ? ` · ${item.document_year}` : ""}</span>
       </div>
       <span class="evidence-confidence">Confianza <b>${fmtNum(item.confidence)}</b>/100</span>
@@ -1063,8 +1102,9 @@ function evidenceCard(item) {
     <div class="evidence-meta">${meta}</div>
     <p class="evidence-effect">${esc(evidenceEffectText(item))}</p>
     ${item.quote ? `<blockquote class="evidence-quote">“${esc(item.quote)}”</blockquote>` : ""}
+    ${autoNote}
     <div class="evidence-foot">
-      <span class="note">Modelo: ${esc(item.model || "—")}${item.reviewer_name ? ` · Revisó: ${esc(item.reviewer_name)}` : ""}</span>
+      <span class="note">Modelo: ${esc(item.model || "—")}${item.reviewer_name ? ` · Revisó: ${esc(item.reviewer_name)}` : ""}${item.auto_approved ? ` · Auto-aprobado${item.reviewed_at ? ` el ${esc(fmtDate(item.reviewed_at, true))}` : ""}` : ""}</span>
       <div class="actions">
         <button class="btn small" type="button" data-ev-view="${item.id}">Detalle</button>
         ${canReview && item.status !== "aprobado" ? `<button class="btn small" type="button" data-ev-approve="${item.id}">Aprobar</button>` : ""}
@@ -1101,7 +1141,8 @@ function openEvidenceDetail(id) {
       <div><span>Archivo</span><b>${esc(item.document_filename || "—")}</b></div>
       <div><span>Extraído</span><b>${esc(fmtDate(item.created_at, true))}</b></div>
       <div><span>Modelo</span><b>${esc(item.model || "—")}</b></div>
-      <div><span>Revisión</span><b>${esc(item.reviewer_name || "Sin revisar")}${item.reviewed_at ? ` · ${esc(fmtDate(item.reviewed_at, true))}` : ""}</b></div>
+      <div><span>Auto-aprobación</span><b>${item.auto_approved ? `Sí · ${esc(item.auto_rule || "regla automática")}` : (item.auto_rule ? `No · ${esc(item.auto_rule)}` : "No")}</b></div>
+      <div><span>Revisión</span><b>${esc(item.reviewer_name || (item.auto_approved ? "Regla automática (sin revisor humano)" : "Sin revisar"))}${item.reviewed_at ? ` · ${esc(fmtDate(item.reviewed_at, true))}` : ""}</b></div>
     </div>
     <div class="actions mt"><button class="btn small" id="evDownloadDoc" type="button">Descargar documento</button></div>
     <form id="evForm" class="evidence-form mt">
@@ -1124,7 +1165,7 @@ function openEvidenceDetail(id) {
           <label>Estado<select name="status">${statusOptions}</select></label>
           <div class="full"><label>Nota de revisión<textarea name="review_notes" rows="2" maxlength="2000">${esc(item.review_notes)}</textarea></label></div>
         </div>
-        <p class="note">${canReview ? "Si editas campos de un registro aprobado y mantienes el estado, se devolverá a pendiente para una nueva revisión. La aprobación y el rechazo quedan en auditoría." : "Tu rol es de lectura: puedes consultar la evidencia, pero no aprobarla ni editarla."}</p>
+        <p class="note">${canReview ? "Si editas campos de un registro aprobado y mantienes el estado, se devolverá a pendiente para una nueva revisión. Rechazar o editar un registro auto-aprobado retira el flag Auto-aprobado y deja la decisión humana en auditoría." : "Tu rol es de lectura: puedes consultar la evidencia, pero no aprobarla ni editarla."}</p>
       </fieldset>
     </form>`,
     canReview ? `<button class="btn ghost" type="button" data-close>Cancelar</button><button class="btn primary" id="evSave" type="button">Guardar revisión</button>` : `<button class="btn ghost" type="button" data-close>Cerrar</button>`);
@@ -1254,6 +1295,10 @@ function trainingPanel(training, active = {}) {
   const evTerritoryText = evProg
     ? `${fmtNum(evProg.territories)} / ${fmtNum(evProg.required_territories)}${evProg.territories_remaining > 0 ? ` · faltan ${fmtNum(evProg.territories_remaining)}` : " · mínimo alcanzado"}`
     : "—";
+  const evAutoText = evProg
+    ? `${fmtNum(evProg.auto_approved_records || 0)} auto / ${fmtNum(evProg.manual_approved_records || 0)} manual · ${evProg.auto_approve_enabled ? `auto-aprobación activa (confianza ≥ ${fmtNum(evProg.auto_approve_min_confidence || 80)})` : "auto-aprobación desactivada"}`
+    : "—";
+  const triggerLabel = (trigger) => trigger === "auto" ? "Automática" : trigger === "evidence" ? "Automática (umbral 20/10)" : "Manual";
   const activeVersion = active.version || "—";
   const activePromoted = Boolean(active.promoted);
   const latestPromoted = Boolean(latest?.promoted);
@@ -1293,7 +1338,7 @@ function trainingPanel(training, active = {}) {
         <div><span>Programación</span><b>${t.autotrain ? `Cada ${fmtNum(t.interval_hours)} h` : "Manual"}</b></div>
         <div><span>Próxima corrida</span><b>${esc(nextDate)}</b></div>
         <div><span>Última corrida</span><b>${esc(latestDate)}</b></div>
-        <div><span>Origen</span><b>${latest ? (latest.trigger === "auto" ? "Automática" : "Manual") : "—"}</b></div>
+        <div><span>Origen</span><b>${latest ? triggerLabel(latest.trigger) : "—"}</b></div>
         <div><span>Entrenamiento / prueba</span><b>${cohort}</b></div>
         <div><span>AUC persistencia</span><b>${fmtDec(aucP)}</b></div>
         <div><span>Mejor AUC ambiental</span><b>${fmtDec(aucE)}</b></div>
@@ -1301,6 +1346,7 @@ function trainingPanel(training, active = {}) {
         <div><span>Mejor R² ambiental</span><b>${fmtDec(r2E)}</b></div>
         <div><span>Evidencia documental</span><b>${evidenceEnabled ? (evidenceUsed ? "Usada (solo aprobada)" : "evidence_used=false (no usada)") : "Deshabilitada (OBS_MODEL_EVIDENCE=0)"}</b></div>
         <div><span>Registros aprobados</span><b>${evApprovedText}</b></div>
+        <div><span>Aprobados auto / manual</span><b>${evAutoText}</b></div>
         <div><span>Territorios con evidencia</span><b>${evTerritoryText}</b></div>
         <div><span>Versión candidata</span><b>${esc(latest?.version || "—")}</b></div>
         <div><span>Promoción</span><b>${latestBadge}</b></div>
@@ -1310,7 +1356,7 @@ function trainingPanel(training, active = {}) {
         ${canRun ? `<button class="btn primary" id="trainModel" type="button" ${disabled ? "disabled" : ""}>${buttonText}</button>` : ""}
         <span class="note">${running ? "La corrida puede tardar unos minutos. Esta página se actualiza sola." : "Entrena con el panel mensual versionado y evalúa el candidato con guardrails."}</span>
       </div>
-      <p class="note mt"><b>Evidencia en la última corrida:</b> evidence_used=${evidenceUsed ? "true" : "false"} · ${esc(evidenceReason || "sin detalle")}. Progreso actual: ${evProg ? `${fmtNum(evProg.approved_records)}/${fmtNum(evProg.required_records)} registros aprobados (faltan ${fmtNum(evProg.records_remaining)}); ${fmtNum(evProg.territories)}/${fmtNum(evProg.required_territories)} territorios (faltan ${fmtNum(evProg.territories_remaining)}).${evProg.reason ? ` ${esc(evProg.reason)}` : ""}` : "sin datos de progreso."} ${evidenceEnabled ? "Solo se usa evidencia con estado aprobado y cobertura mínima de 20 registros y 10 territorios; si no se cumple, la corrida continúa sin el feature y lo declara." : "La evidencia está deshabilitada en esta configuración; el modelo usa solo el panel estructurado."}</p>
+      <p class="note mt"><b>Evidencia en la última corrida:</b> evidence_used=${evidenceUsed ? "true" : "false"} · ${esc(evidenceReason || "sin detalle")}. Progreso actual: ${evProg ? `${fmtNum(evProg.approved_records)}/${fmtNum(evProg.required_records)} registros aprobados (${fmtNum(evProg.auto_approved_records || 0)} auto / ${fmtNum(evProg.manual_approved_records || 0)} manual; faltan ${fmtNum(evProg.records_remaining)}); ${fmtNum(evProg.territories)}/${fmtNum(evProg.required_territories)} territorios (faltan ${fmtNum(evProg.territories_remaining)}).${evProg.reason ? ` ${esc(evProg.reason)}` : ""}` : "sin datos de progreso."} ${evidenceEnabled ? "Solo se usa evidencia con estado aprobado (manual o por regla automática determinista) y cobertura mínima de 20 registros y 10 territorios; si al auto-aprobar se cruza el umbral puede programarse un reentrenamiento sin solaparse; si no se cumple, la corrida continúa sin el feature y lo declara." : "La evidencia está deshabilitada en esta configuración; el modelo usa solo el panel estructurado."}</p>
       <p class="note mt"><b>Importante:</b> la promoción automática solo actualiza la ficha activa del backend y de esta PWA; el dashboard estático y el índice público no se regeneran solos. El modelo ambiental sigue sin superar a la persistencia y no se usa como alerta. Para promocionar, el candidato no debe degradar AUC/F1/R² de persistencia y debe mejorar el mejor AUC ambiental por más de 0,005.</p>
     </div>
   </div>`;
@@ -1321,7 +1367,7 @@ function trainingHistory(training) {
   if (!runs.length) return "";
   const rows = runs.slice(0, 6).map((run) => `<tr>
     <td>${esc(fmtDate(run.started_at, true))}</td>
-    <td>${run.trigger === "auto" ? "Automática" : "Manual"}</td>
+    <td>${run.trigger === "auto" ? "Automática" : run.trigger === "evidence" ? "Automática (umbral 20/10)" : "Manual"}</td>
     <td><span class="badge ${run.status === "ok" ? "ok" : run.status === "error" ? "bad" : "warn"}">${esc(runStatusLabel(run.status))}</span></td>
     <td>${fmtDec(run.auc_persistence)}</td>
     <td>${fmtDec(run.r2_environmental)}</td>

@@ -179,6 +179,8 @@ def build_evidence_feature(settings: Settings) -> EvidenceFeature:
         ).fetchall()
 
     approved = len(rows)
+    # Los registros auto-aprobados tienen status='aprobado' y entran al feature
+    # exactamente igual que los aprobados manualmente; no se inventa nada.
     territories: set[str] = set()
     unresolved = 0
     without_year = 0
@@ -293,10 +295,12 @@ def evidence_progress(settings: Settings) -> dict[str, Any]:
     init_db(settings)
     with db(settings) as conn:
         rows = conn.execute(
-            """SELECT territory, year, effect_direction, confidence
+            """SELECT territory, year, effect_direction, confidence,
+                      COALESCE(auto_approved, 0) AS auto_approved
                FROM evidence_records WHERE status = 'aprobado'"""
         ).fetchall()
     approved = len(rows)
+    auto_approved = sum(1 for row in rows if int(row["auto_approved"] or 0) == 1)
     territories: set[str] = set()
     directional = 0
     for row in rows:
@@ -332,6 +336,12 @@ def evidence_progress(settings: Settings) -> dict[str, Any]:
     return {
         "enabled": bool(settings.model_evidence),
         "approved_records": approved,
+        "auto_approved_records": auto_approved,
+        "manual_approved_records": max(0, approved - auto_approved),
+        "auto_approve_enabled": bool(settings.evidence_auto_approve),
+        "auto_approve_min_confidence": int(
+            settings.evidence_auto_approve_min_confidence
+        ),
         "required_records": EVIDENCE_MIN_RECORDS,
         "records_remaining": max(0, EVIDENCE_MIN_RECORDS - approved),
         "territories": len(territories),

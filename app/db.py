@@ -124,7 +124,9 @@ CREATE TABLE IF NOT EXISTS evidence_records (
     created_at TEXT NOT NULL,
     reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     reviewed_at TEXT,
-    review_notes TEXT NOT NULL DEFAULT ''
+    review_notes TEXT NOT NULL DEFAULT '',
+    auto_approved INTEGER NOT NULL DEFAULT 0 CHECK (auto_approved IN (0, 1)),
+    auto_rule TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_document ON evidence_records(document_id);
 CREATE INDEX IF NOT EXISTS idx_evidence_status ON evidence_records(status);
@@ -254,6 +256,14 @@ MODEL_RUN_MIGRATIONS = {
     "promotion_reason": "TEXT NOT NULL DEFAULT ''",
 }
 
+# Columnas aditivas para auditar la auto-aprobación por reglas deterministas.
+# auto_approved = 1 solo cuando la regla aprobó el registro; auto_rule guarda
+# la regla aplicada o el motivo por el que quedó pendiente.
+EVIDENCE_RECORD_MIGRATIONS = {
+    "auto_approved": "INTEGER NOT NULL DEFAULT 0",
+    "auto_rule": "TEXT NOT NULL DEFAULT ''",
+}
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -283,10 +293,22 @@ def init_db(settings: Settings) -> None:
         for name, ddl in MODEL_RUN_MIGRATIONS.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE model_runs ADD COLUMN {name} {ddl}")
-        # Migración aditiva v4: estado por documento y ejecuciones del batch
-        # de extracción. Las tablas nuevas usan CREATE IF NOT EXISTS y no
+        # Migración aditiva v5: auto-aprobación trazable en evidence_records.
+        # Se añaden columnas si la tabla existía de una versión anterior.
+        evidence_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(evidence_records)")
+        }
+        for name, ddl in EVIDENCE_RECORD_MIGRATIONS.items():
+            if name not in evidence_columns:
+                conn.execute(f"ALTER TABLE evidence_records ADD COLUMN {name} {ddl}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_evidence_auto "
+            "ON evidence_records(auto_approved, status)"
+        )
+        # Migración aditiva v4→v5: estado por documento/ejecuciones y
+        # auto-aprobación. Las tablas nuevas usan CREATE IF NOT EXISTS y no
         # borran datos previos.
-        conn.execute("PRAGMA user_version = 4")
+        conn.execute("PRAGMA user_version = 5")
 
 
 def seed_admin(settings: Settings) -> None:
