@@ -481,6 +481,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "radar_interval_minutes": settings.bot_interval_minutes,
             "evidence_autorun": bool(settings.evidence_autorun),
             "evidence_interval_minutes": settings.evidence_interval_minutes,
+            "model_evidence_enabled": bool(settings.model_evidence),
             "time": _now(),
         }
 
