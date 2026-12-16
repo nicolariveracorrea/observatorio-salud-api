@@ -11,7 +11,8 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Roles `admin`, `analista` y `lector`.
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
-- Extracción de evidencia estructurada desde PDF/DOCX/TXT con NVIDIA, individual o en lote en segundo plano (`POST /api/evidence/extract-all`), con auto-run (`OBS_EVIDENCE_AUTORUN`), estado/errores por documento y deduplicación.
+- Recuperación real y verificable de papers open access desde fuentes oficiales (**Europe PMC REST**, XML de PMC OA/BioC; **Crossref/OpenAlex** solo metadatos) con `POST /api/papers/recover` en segundo plano, deduplicación, SHA-256, procedencia/licencia y cola automática para extracción de evidencia (`app/papers.py`). Solo guarda textos completos OA validados; nunca paywalls ni abstracts como completos.
+- Extracción de evidencia estructurada desde PDF/DOCX/TXT/MD/CSV/XML JATS-BioC con NVIDIA, individual o en lote en segundo plano (`POST /api/evidence/extract-all`), con auto-run (`OBS_EVIDENCE_AUTORUN`), estado/errores por documento y deduplicación.
 - Auto-aprobación autónoma por reglas deterministas (`OBS_EVIDENCE_AUTO_APPROVE=1`, umbral de confianza configurable por defecto 80), con motivo registrado para los pendientes, flag `auto_approved`/`auto_rule`, auditoría `evidence.auto_approve` sin usuario y revisión/rechazo/edición humana posterior. Aprobación en bloque con confirmación explícita (`POST /api/evidence/approve-bulk`), auditoría y exportación CSV de lo aprobado.
 - Feature opcional `evidence_score` para el reentrenamiento, construido solo con evidencia aprobada y sujeto a umbrales de cobertura (`OBS_MODEL_EVIDENCE=1`, ≥20 registros aprobados y ≥10 territorios). La UI de Modelo/Evidencia muestra el progreso actual y cuánto falta para los umbrales.
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`, con copia de respaldo versionada.
@@ -26,6 +27,7 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - No usa el modelo ambiental como alerta temprana: su AUC sigue por debajo de la persistencia y su R² es negativo.
 - No incorpora automáticamente los datasets publicados al HTML del dashboard.
 - No usa papers crudos como variables del modelo ni los indexa. La evidencia aprobada solo puede aportar `evidence_score` si `OBS_MODEL_EVIDENCE=1` y hay al menos 20 registros aprobados en 10 territorios; si no, la corrida sigue sin ese feature.
+- La recuperación de papers OA solo usa fuentes oficiales abiertas y no intenta acceder a paywalls ni a contenido restringido; no ejecuta revisión sistemática ni validación metodológica automática. Las URLs arbitrarias de documentos/hallazgos no se descargan: se resuelven por identificadores o título en fuentes oficiales.
 - No convierte la extracción automática ni la auto-aprobación por reglas en una revisión sistemática ni valida la calidad metodológica. La auto-aprobación es un filtro determinista auditable y revisable, no una aprobación a ciegas ni una garantía de validez; la revisión humana posterior sigue disponible y recomendada.
 - No hace OCR: un PDF escaneado sin capa de texto devuelve un error claro y no se inventan datos.
 - No tiene recuperación de contraseña por correo ni MFA.
@@ -43,6 +45,7 @@ Para que una versión promovida llegue al dashboard público hay que regenerar e
 │   ├── security.py     Hash de contraseñas y tokens
 │   ├── ingest.py       Validación de CSV/XLSX
 │   ├── bot.py          Radar de evidencia (PubMed, noticias y resumen IA)
+│   ├── papers.py       Recuperación OA oficial (Europe PMC/PMC), validación y dedupe
 │   ├── evidence.py     Extracción documental, revisión, CSV y feature de evidencia
 │   ├── training.py     Reentrenamiento, guardrails y promoción de la ficha activa
 │   ├── training/data/  Panel versionado y resumen base del modelo
@@ -108,7 +111,11 @@ El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usu
 | POST | `/api/documents` | analista | Sube un documento. |
 | GET | `/api/documents/{id}/download` | autenticado | Descarga el archivo. |
 | DELETE | `/api/documents/{id}` | admin | Elimina el documento. |
-| POST | `/api/documents/{id}/extract-evidence` | analista | Extrae registros desde PDF/DOCX/TXT y aplica auto-aprobación por reglas si está activa; devuelve `created`, `auto_approved`, `auto_approve_pending` y `auto_approve`; `422` si no se puede leer, `502` si el JSON es inválido, `503` sin NVIDIA y `409` si ya hay una extracción en curso. |
+| POST | `/api/papers/recover` | analista | Inicia en segundo plano la recuperación de papers OA oficiales (Europe PMC REST/PMC OA; metadatos Crossref/OpenAlex) y devuelve `202` con `run_id`; `409` si ya hay una recuperación en curso; `503` si está desactivada o falta `httpx`. Audita `papers.recover`. |
+| GET | `/api/papers/status` | autenticado | Estado del job actual/último: encontrados, descargados, completos, solo abstract, duplicados, errores, fuentes, consultas y totales reales. |
+| GET | `/api/papers/statistics` | autenticado | Totales reales por fuente y estado en `papers`, documentos enlazados, bytes e intentos. |
+| GET | `/api/papers/report` | autenticado | Reporte JSON con última ejecución, consultas/resultados, estadísticas y papers; `?format=csv` exporta CSV UTF-8. |
+| POST | `/api/documents/{id}/extract-evidence` | analista | Extrae registros desde PDF/DOCX/TXT/XML y aplica auto-aprobación por reglas si está activa; devuelve `created`, `auto_approved`, `auto_approve_pending` y `auto_approve`; `422` si no se puede leer, `502` si el JSON es inválido, `503` sin NVIDIA y `409` si ya hay una extracción en curso. |
 | POST | `/api/evidence/extract-all` | analista | Lanza la extracción en lote en segundo plano de todos los documentos pendientes (también aplica auto-aprobación por reglas); `202` si arranca, `200` si no hay pendientes, `409` si ya hay una extracción en curso, `503` sin `OBS_NVIDIA_API_KEY`. |
 | GET | `/api/evidence/status` | autenticado | Estado de la cola: última ejecución, documentos pendientes/procesados/errores, registros por estado, `approvals` (auto vs manual), `auto_approve` (estado, umbral, regla, rango de años), progreso hacia 20/10 y configuración del auto-run. |
 | GET | `/api/evidence` | autenticado | Lista evidencia con `status`, `territory`, `document_id`, `auto_approved` (`1` auto / `0` manual), `limit` y `offset`; devuelve `items` con `auto_approved`/`auto_rule`, `counts` y `approvals`. |
@@ -185,11 +192,12 @@ Si la auto-aprobación cruza los umbrales de cobertura (≥20 aprobados y ≥10 
 
 Campos extraídos: territorio/departamento, año, tipo de estudio, exposición, desenlace, dirección del efecto (`aumenta`, `disminuye`, `sin_efecto`, `mixto`, `no_especificado`), tamaño de efecto, unidad, IC95 inferior/superior, población, hallazgo clave, cita textual corta y confianza 0–100. El detalle original del modelo se conserva en `raw_json`.
 
-Las tablas `evidence_records`, `evidence_document_state` y `evidence_runs` se crean con `CREATE TABLE IF NOT EXISTS` al arrancar. En una base existente la migración es aditiva (no borra datos) y deja `PRAGMA user_version = 5`; añade `auto_approved` (0/1) y `auto_rule` a `evidence_records` si faltan. Los registros y el estado se eliminan en cascada si se borra su documento. La información de estado por documento también se expone en `GET /api/documents` (`evidence_status`, `evidence_error`, `evidence_attempts`, `evidence_records`).
+Las tablas `evidence_records`, `evidence_document_state` y `evidence_runs` se crean con `CREATE TABLE IF NOT EXISTS` al arrancar. En una base existente la migración es aditiva (no borra datos); la versión actual del esquema es `PRAGMA user_version = 6` (v5 añadió `auto_approved`/`auto_rule` a `evidence_records` y v6 añade la procedencia en `documents` y las tablas `papers`, `paper_runs` y `paper_attempts`). Los registros y el estado se eliminan en cascada si se borra su documento. La información de estado por documento también se expone en `GET /api/documents` (`evidence_status`, `evidence_error`, `evidence_attempts`, `evidence_records`).
 
 ### Lectura de archivos y límites
 
 - **PDF:** `pypdf`, hasta 40 páginas y 40 000 caracteres. Si el PDF está escaneado o no tiene capa de texto, devuelve `422` con un mensaje claro; **no se aplica OCR ni se inventa texto**.
+- **XML JATS / BioC de PMC OA:** parser `ElementTree`, extrae título, resumen y cuerpo/secciones; permite leer directamente el XML original recuperado de Europe PMC/PMC.
 - **DOCX:** `python-docx`, párrafos y tablas.
 - **TXT/MD/CSV:** decodificación UTF-8/UTF-16/CP1252/Latin-1. Si hay menos de 40 caracteres útiles, devuelve `422`.
 - **Imágenes u otros formatos:** `422` con la lista de formatos soportados.
@@ -224,6 +232,50 @@ Las tablas `evidence_records`, `evidence_document_state` y `evidence_runs` se cr
 6. Los guardrails de promoción no cambian: evidencia no aprobada no participa, y un candidato con evidencia sigue sujeto a validación temporal y a las mismas reglas de persistencia/AUC ambiental.
 
 > **Límite explícito:** esto no convierte el modelo en una validación causal. La evidencia documental es escasa y observacional; 20 registros en 10 territorios es un mínimo de cobertura, no una garantía de representatividad. El dashboard estático, el índice y el simulador no se regeneran ni cambian por este feature.
+
+## Recuperación de papers open access (Fase 1A, v26)
+
+`app/papers.py` recupera papers reales de fuentes oficiales y los integra al flujo **Documentos → extracción de evidencia → revisión/modelo/PWA**, sin simular descargas ni inventar datos.
+
+### Fuentes y reglas
+
+- **Europe PMC REST** (`search`, `resultType=core`, `OPEN_ACCESS:Y AND HAS_FT:Y`) como fuente prioritaria de descubrimiento y metadatos (títulos, autores, año, revista, DOI/PMID/PMCID, licencia y enlaces OA).
+- **Texto completo OA:** primero `fullTextXML` oficial de Europe PMC para PMC OA; si tarda demasiado o falla, se usa el XML **BioC oficial de PMC OA** (`pmc.ncbi.nlm.nih.gov/research/bionlp/.../BioC_xml/...`), servicio permitido por NCBI. El fallback PDF OA de Europe PMC está implementado pero no se usa si hay XML válido. No se usa el servicio legado `oa.fcgi` (retirado por NCBI en 2026).
+- **Crossref / OpenAlex** solo para resolver metadatos/DOI de referencias existentes en `documents`/`bot_findings` cuando Europe PMC no devuelve un registro; nunca se marcan como texto completo ni se descargan desde esas fuentes. **Unpaywall** no se usa porque requiere credenciales/email no configurados; no se inventan claves.
+- **Solo open access:** sin paywalls, sin scraping agresivo ni descarga de URLs arbitrarias. User-Agent institucional configurable, pausa entre llamadas y reintentos con `Retry-After` en 429/5xx.
+- Consultas guardadas por ejecución (español/inglés) en `paper_runs.queries_json` y en cada paper (`query_name`, `query_text`): Perú + contaminación del aire/PM2.5/mortalidad; temperatura/mortalidad; desigualdad socioeconómica/mortalidad; dengue/clima Perú; salud pública/machine learning.
+- Al inicio de cada ejecución se resuelven DOI/PMID/PMCID/URL de `documents` y `bot_findings` existentes (una URL genérica con título intenta búsqueda por título en Europe PMC; nunca se descarga la URL arbitraria).
+
+### Flujo, validación y estados
+
+1. `POST /api/papers/recover` (admin/analista) crea un `paper_runs` y lanza la recuperación en segundo plano con `asyncio`, sin bloquear la petición. Devuelve `202` con `run_id`; `409` si ya hay una ejecución en curso (también comprueba la base para evitar solapamientos); `503` si `OBS_PAPERS_ENABLED=0` o falta `httpx`. Audita `papers.recover`.
+2. Los candidatos se deduplican por DOI/PMID/PMCID/título dentro de la ejecución y contra `papers`, `documents` (incluido SHA-256 y DOI/PMID/PMCID existentes) para no repetir documentos. Estados por paper: `discovered`, `downloading`, `downloaded`, `processing`, `extracted`, `abstract_only`, `duplicate`, `error`. Cada intento/error se registra en `paper_attempts` (fuente, URL, acción, HTTP, error, bytes, SHA-256).
+3. Antes de guardar se valida formato por contenido (XML JATS/BioC o PDF), tamaño máximo (`OBS_MAX_DOC_MB`), título, DOI/identificadores, presencia de cuerpo full-text (un XML que solo trae resumen se rechaza como `abstract_only`), integridad y legibilidad con `read_document_text`. Los archivos reales se guardan con `save_bytes` en el almacenamiento del backend y SHA-256.
+4. Solo un texto completo OA validado crea un registro en `documents` con metadatos de procedencia (`source`, `source_url`, `license`, `doi`, `pmid`, `pmcid`, `sha256`, `size`, `filename`, notas) y queda en `evidence_document_state` con `needs_extraction=1` (cola de la extracción de evidencia existente). Si hay clave NVIDIA y `OBS_EVIDENCE_AUTORUN=1`, al terminar se dispara la extracción en segundo plano sin solaparse; si no, el scheduler la recogerá.
+5. Al arrancar el servicio, las ejecuciones `running` se marcan como error interrumpido y los papers que quedaron `downloading` vuelven a `discovered` para reintentarse. Los estados `processing`/`extracted` se sincronizan con `evidence_document_state`. `GET /api/health` expone `papers_enabled`, `papers_available` y `papers_running`.
+
+### Migración y persistencia
+
+La migración v5→v6 es **aditiva** (`PRAGMA user_version = 6`): crea las tablas `papers`, `paper_runs` y `paper_attempts` con `CREATE TABLE IF NOT EXISTS` y añade las columnas `source`, `source_url`, `license`, `doi`, `pmid`, `pmcid` a `documents` si faltan, sin borrar datos existentes. No toca datasets, índice ni umbrales 20/10.
+
+### Variables de entorno
+
+| Variable | Uso |
+|---|---|
+| `OBS_PAPERS_ENABLED` | `1`/`0` (1 por defecto). Si es 0, `POST /api/papers/recover` responde `503`. |
+| `OBS_PAPERS_MAX_RESULTS_PER_QUERY` | Resultados por consulta (3 por defecto, 1–10). |
+| `OBS_PAPERS_MAX_DOWNLOADS` | Máximo de descargas/validaciones por ejecución (5 por defecto, 1–20); los candidatos restantes quedan `discovered` para otra corrida. |
+| `OBS_PAPERS_TIMEOUT_SECONDS` | Timeout HTTP por petición (40 por defecto, 5–120). |
+| `OBS_PAPERS_REQUEST_INTERVAL_MS` | Pausa entre llamadas a la misma fuente (500 ms por defecto; 0 permitido en pruebas). |
+| `OBS_PAPERS_USER_AGENT` | User-Agent institucional opcional; por defecto identifica al Observatorio y su URL pública. |
+
+### Límites que hay que decir en voz alta
+
+- Solo se recupera **open access** desde fuentes oficiales; no se intenta acceder a paywalls ni a contenido restringido. Un paper sin full text OA verificable queda `abstract_only` con motivo y **no** crea documento.
+- La recuperación descarga y valida texto; **no** ejecuta revisión sistemática, evaluación de riesgo de sesgo ni validación causal. La extracción de evidencia depende de `OBS_NVIDIA_API_KEY`, del scheduler o de **Procesar papers**, y la revisión humana sigue siendo necesaria.
+- Los papers crudos no entrenan el modelo ni modifican el índice. Solo evidencia aprobada con cobertura ≥20 registros y ≥10 territorios puede aportar `evidence_score` si `OBS_MODEL_EVIDENCE=1`.
+- En Render free el servicio se duerme y el disco es efímero: los XML/PDF, documentos y papers recuperados pueden perderse al reiniciar; para conservarlos hace falta un plan con disco persistente.
+- La prueba real Fase 1A (3 papers completos OA de Perú/ambiente/salud, con DOI/PMCID/licencia/bytes/SHA-256 y reporte) está documentada en `15_Papers/REPORTE_RECUPERACION_FASE1A.md` y `15_Papers/recuperados/`.
 
 ## Modelo y reentrenamiento automático
 
@@ -276,6 +328,12 @@ Variables:
 | `OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE` | Confianza mínima 0–100 para auto-aprobar (80 por defecto). Se aplica junto con territorio departamental, año 2014–2025, campos completos y dirección válida. |
 | `OBS_MODEL_EVIDENCE` | `0` por defecto en el código; `1` en `render.yaml` y `.env.example`. Con `1`, añade `evidence_score` y `evidence_available` solo si hay ≥20 registros aprobados y ≥10 territorios; si no, la corrida sigue sin ese feature y lo declara (`evidence_used=false`). |
 | `OBS_MODEL_SUMMARY` | Ruta opcional al resumen base del modelo activo. |
+| `OBS_PAPERS_ENABLED` | `1`/`0` (1 por defecto). Activa la recuperación de papers OA; si es 0, `POST /api/papers/recover` devuelve `503`. |
+| `OBS_PAPERS_MAX_RESULTS_PER_QUERY` | Resultados por consulta temática en Europe PMC (3 por defecto). |
+| `OBS_PAPERS_MAX_DOWNLOADS` | Límite de descargas/validaciones por ejecución (5 por defecto); el resto queda `discovered`. |
+| `OBS_PAPERS_TIMEOUT_SECONDS` | Timeout HTTP para fuentes oficiales (40 por defecto). |
+| `OBS_PAPERS_REQUEST_INTERVAL_MS` | Pausa entre solicitudes a la misma fuente (500 ms por defecto). |
+| `OBS_PAPERS_USER_AGENT` | User-Agent institucional opcional para las APIs oficiales. |
 
 > El reentrenamiento automático **no entrena con papers crudos**. Un PDF no es una fila del panel. Con `OBS_MODEL_EVIDENCE=1`, el pipeline construye un feature agregado exclusivamente desde evidencia con estado `aprobado` (manual o auto-aprobada por la regla determinista, que es revisable y auditable); sin aprobación o sin cobertura suficiente (≥20 registros y ≥10 territorios, umbrales intactos), no se usa y la corrida declara `evidence_used=false`. Esto no sustituye una validación causal ni una revisión sistemática.
 
@@ -354,7 +412,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos, que el bot no salga a la red cuando está desactivado y que los hallazgos guardados queden en cola de evidencia. `tests/test_evidence.py` usa una respuesta NVIDIA falsa (sin red) y cubre extracción TXT/DOCX/PDF con texto, parsing y normalización, PDF ilegible, formato no soportado, JSON inválido (502), falta de clave (503), aprobación individual y en bloque con confirmación explícita, rechazo, edición que exige nueva revisión, permisos, exportación CSV, extracción en lote en segundo plano con deduplicación y `409`, auto-run al arrancar, disparo por subida, tope de reintentos/errores permanentes, rechazados no reprocesados, estado por documento, progreso hacia umbrales, feature de evidencia, migración aditiva v5 y auto-aprobación (configuración, alta confianza con campos completos, baja confianza, territorio/año/dirección/cita/confianza inválidos o ausentes, idempotencia, auditoría `evidence.auto_approve` con `user_id=NULL`, rechazo/edición humana posterior, feature con auto-aprobados, cruce de umbral con entrenamiento no bloqueante). `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción, `evidence_used=false` por defecto y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **55 pruebas**.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos, que el bot no salga a la red cuando está desactivado y que los hallazgos guardados queden en cola de evidencia. `tests/test_evidence.py` usa una respuesta NVIDIA falsa (sin red) y cubre extracción TXT/DOCX/PDF con texto, parsing y normalización, PDF ilegible, formato no soportado, JSON inválido (502), falta de clave (503), aprobación individual y en bloque con confirmación explícita, rechazo, edición que exige nueva revisión, permisos, exportación CSV, extracción en lote en segundo plano con deduplicación y `409`, auto-run al arrancar, disparo por subida, tope de reintentos/errores permanentes, rechazados no reprocesados, estado por documento, progreso hacia umbrales, feature de evidencia, migración aditiva v6 y auto-aprobación (configuración, alta confianza con campos completos, baja confianza, territorio/año/dirección/cita/confianza inválidos o ausentes, idempotencia, auditoría `evidence.auto_approve` con `user_id=NULL`, rechazo/edición humana posterior, feature con auto-aprobados, cruce de umbral con entrenamiento no bloqueante). `tests/test_papers.py` usa HTTP mockeado (sin red) y cubre parseo Europe PMC, reintentos con `Retry-After`, validación XML JATS/BioC/PDF (título/DOI/integridad/abstract-only/tamaño), lectura XML en evidencia, extracción de identificadores y metadatos Crossref/OpenAlex, permisos 401/403, `409`/`503`, integración `/api/papers/recover`→`documents`→cola de evidencia, deduplicación por DOI/PMCID/SHA-256, reporte JSON/CSV, resolución de referencias y recuperación tras reinicio. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción, `evidence_used=false` por defecto y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **67 pruebas**.
 
 ## Despliegue en Render
 

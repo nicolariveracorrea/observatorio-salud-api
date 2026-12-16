@@ -47,7 +47,7 @@ log = logging.getLogger("observatorio.evidence")
 NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 EVIDENCE_STATUSES = ("pendiente", "aprobado", "rechazado")
 EFFECT_DIRECTIONS = ("aumenta", "disminuye", "sin_efecto", "mixto", "no_especificado")
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".md", ".csv"}
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".md", ".csv", ".xml"}
 MAX_PDF_PAGES = 40
 MAX_TEXT_CHARS = 40_000
 MAX_PROMPT_CHARS = 28_000
@@ -363,6 +363,81 @@ def _read_docx(path: Path) -> ExtractedText:
     return ExtractedText(text=text[:MAX_TEXT_CHARS], pages=0, truncated=truncated, warnings=())
 
 
+def _read_xml(path: Path) -> ExtractedText:
+    """Lee XML JATS de artículos OA (Europe PMC/PMC) como texto legible."""
+    try:
+        import xml.etree.ElementTree as ET
+    except ImportError as exc:  # pragma: no cover - stdlib
+        raise EvidenceUnavailableError("No está disponible el lector XML del servidor.") from exc
+    try:
+        raw = path.read_bytes()
+        root = ET.fromstring(raw)
+    except (OSError, ET.ParseError) as exc:
+        raise EvidenceUnreadableError(
+            f"No se pudo leer el XML ({type(exc).__name__}). Verifica que sea un XML JATS válido."
+        ) from exc
+    tag = str(getattr(root, "tag", "") or "").split("}", 1)[-1].lower()
+    if tag not in {"article", "collection", "article-set"}:
+        raise EvidenceUnreadableError(
+            "El XML no corresponde a un artículo JATS/PMC utilizable."
+        )
+
+    def bioc_text() -> str:
+        parts: list[str] = []
+        for document in root.findall(".//document"):
+            for passage in document.findall(".//passage"):
+                infons = {
+                    str(infon.get("key") or ""): (infon.text or "").strip()
+                    for infon in passage.findall("infon")
+                }
+                if str(infons.get("type") or "").lower() == "ref":
+                    continue
+                text = block_plain_text(passage)
+                if text:
+                    parts.append(text)
+        return _clean_extracted("\n".join(parts))
+
+    def block_plain_text(element: Any) -> str:
+        texts = [
+            (node.text or "").strip()
+            for node in element.iter()
+            if str(getattr(node, "tag", "") or "").split("}", 1)[-1].lower()
+            in {"text", "title", "td", "th"}
+        ]
+        if texts:
+            return _clean_extracted("\n".join(item for item in texts if item))
+        return " ".join((node.text or "").strip() for node in element.iter() if node.text).strip()
+
+    def block_text(element: Any) -> str:
+        parts: list[str] = []
+        for item in element.iter():
+            item_tag = str(getattr(item, "tag", "") or "").split("}", 1)[-1].lower()
+            if item_tag in {"title", "p", "label", "caption", "td", "th", "tr", "list-item"}:
+                text = "".join(item.itertext())
+                if text.strip():
+                    parts.append(text)
+        if not parts:
+            parts = list(element.itertext())
+        return _clean_extracted("\n".join(parts))
+
+    blocks: list[str] = []
+    for selector in (".//article-title", ".//abstract", ".//body"):
+        for element in root.findall(selector):
+            text = block_text(element)
+            if text:
+                blocks.append(text)
+    text = _clean_extracted("\n\n".join(blocks))
+    if not text and root.findall(".//document//passage"):
+        # XML BioC de PMC OA (sin JATS article-title/abstract/body).
+        text = bioc_text()
+    if len(re.sub(r"\s+", "", text)) < 40:
+        raise EvidenceUnreadableError(
+            "El XML no contiene texto full-text o resumen utilizable. No se inventaron datos."
+        )
+    truncated = len(text) > MAX_TEXT_CHARS
+    return ExtractedText(text=text[:MAX_TEXT_CHARS], pages=0, truncated=truncated, warnings=())
+
+
 def _read_text(path: Path) -> ExtractedText:
     try:
         raw = path.read_bytes()
@@ -388,10 +463,12 @@ def read_document_text(path: Path, filename: str) -> ExtractedText:
         return _read_pdf(path)
     if suffix == ".docx":
         return _read_docx(path)
+    if suffix == ".xml":
+        return _read_xml(path)
     if suffix in {".txt", ".md", ".csv"}:
         return _read_text(path)
     raise EvidenceUnsupportedError(
-        "Formato no soportado para extracción. Usa PDF con texto, DOCX, TXT, MD o CSV. "
+        "Formato no soportado para extracción. Usa PDF con texto, DOCX, TXT, MD, CSV o XML JATS. "
         "Las imágenes y los PDF escaneados requieren OCR, que no forma parte de este pipeline."
     )
 

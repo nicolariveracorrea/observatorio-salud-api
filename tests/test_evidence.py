@@ -779,7 +779,7 @@ def test_init_db_migrates_existing_database_additively(tmp_path: Path):
     with db(settings) as conn:
         assert conn.execute("SELECT text FROM legacy_note").fetchone()["text"] == "conservar"
         assert conn.execute("SELECT COUNT(*) AS n FROM evidence_records").fetchone()["n"] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
 
 def test_init_db_creates_evidence_table(tmp_path: Path):
@@ -805,7 +805,7 @@ def test_init_db_creates_evidence_table(tmp_path: Path):
         "auto_approved",
         "auto_rule",
     } <= columns
-    assert version == 5
+    assert version == 6
     with db(settings) as conn:
         state_tables = {
             row["name"]
@@ -1839,4 +1839,4 @@ def test_init_db_migrates_evidence_records_auto_columns(tmp_path: Path):
         assert row["auto_rule"] == ""
         assert row["status"] == "aprobado"
         assert row["review_notes"] == "revisión humana previa"
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6

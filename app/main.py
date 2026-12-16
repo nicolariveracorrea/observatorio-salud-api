@@ -78,6 +78,18 @@ from .evidence import (
     update_record as update_evidence_record,
 )
 from .ingest import DEPARTMENTS, DEPT_BY_CODE, INDICATORS, parse_upload, resolve_department
+from .papers import (
+    PapersBusyError,
+    PapersManager,
+    PapersUnavailableError,
+    build_report_payload as paper_report_payload,
+    build_status_payload as paper_status_payload,
+    export_report_csv as paper_report_csv,
+    mark_stale_paper_runs,
+    paper_statistics,
+    papers_available,
+    recover_stale_papers,
+)
 from .security import (
     ROLE_RANK,
     hash_password,
@@ -305,6 +317,12 @@ def _document_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "uploaded_by": data["uploaded_by"],
         "uploader_name": data.get("uploader_name", ""),
         "created_at": data["created_at"],
+        "source": data.get("source", ""),
+        "source_url": data.get("source_url", ""),
+        "license": data.get("license", ""),
+        "doi": data.get("doi", ""),
+        "pmid": data.get("pmid", ""),
+        "pmcid": data.get("pmcid", ""),
         "evidence_status": data.get("evidence_status"),
         "evidence_error": data.get("evidence_error", ""),
         "evidence_attempts": data.get("evidence_attempts", 0),
@@ -378,6 +396,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     training_manager = TrainingManager(settings)
     evidence_manager = EvidenceManager(settings)
     evidence_manager.training_manager = training_manager
+    papers_manager = PapersManager(settings)
+    papers_manager.evidence_manager = evidence_manager
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -388,6 +408,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         mark_stale_model_runs(settings)
         mark_stale_evidence_runs(settings)
         recover_stale_evidence(settings)
+        mark_stale_paper_runs(settings)
+        recover_stale_papers(settings)
         try:
             # Candidatos creados antes de la promoción automática: si cumplen
             # los guardrails, se promueven al arrancar sin intervención humana.
@@ -402,6 +424,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.bot = bot_manager
         app.state.training = training_manager
         app.state.evidence = evidence_manager
+        app.state.papers = papers_manager
         bot_manager.start_autorun()
         training_manager.start_autorun()
         evidence_manager.start_autorun()
@@ -411,6 +434,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             await bot_manager.shutdown()
             await training_manager.shutdown()
             await evidence_manager.shutdown()
+            await papers_manager.shutdown()
 
     app = FastAPI(
         title=settings.app_name,
@@ -424,6 +448,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.state.bot = bot_manager
     app.state.training = training_manager
     app.state.evidence = evidence_manager
+    app.state.papers = papers_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -493,6 +518,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             ),
             "evidence_auto_approve_rule": AUTO_APPROVE_RULE_VERSION,
             "model_evidence_enabled": bool(settings.model_evidence),
+            "papers_enabled": bool(settings.papers_enabled),
+            "papers_available": bool(papers_available()),
+            "papers_running": bool(papers_manager.running),
             "time": _now(),
         }
 
@@ -1444,6 +1472,123 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 _client_ip(request),
             )
         return updated
+
+    # ------------------------------------------------------------------ papers
+    @app.post("/api/papers/recover", status_code=202)
+    async def recover_open_access_papers(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        manager: PapersManager = request.app.state.papers
+        if not settings.papers_enabled or not papers_available():
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "papers.recover",
+                    "papers",
+                    "recover",
+                    "error: recuperación desactivada o sin httpx",
+                    _client_ip(request),
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "La recuperación de papers open access está desactivada o falta "
+                    "la dependencia httpx en el servidor."
+                ),
+            )
+        try:
+            run_id = manager.start(
+                trigger="manual",
+                user_id=user["id"],
+                ip=_client_ip(request),
+            )
+        except PapersBusyError as exc:
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "papers.recover",
+                    "papers",
+                    "recover",
+                    f"rechazado: {str(exc)[:300]}",
+                    _client_ip(request),
+                )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PapersUnavailableError as exc:
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "papers.recover",
+                    "papers",
+                    "recover",
+                    f"error: {str(exc)[:300]}",
+                    _client_ip(request),
+                )
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        with db(settings) as conn:
+            _audit(
+                conn,
+                user["id"],
+                "papers.recover",
+                "papers",
+                run_id,
+                "Recuperación de papers OA iniciada en segundo plano (solo fuentes abiertas oficiales; sin paywalls)",
+                _client_ip(request),
+            )
+        return {
+            "run_id": run_id,
+            "status": "running",
+            "message": (
+                "Recuperación de papers open access iniciada en segundo plano. "
+                "Solo los textos completos OA validados se guardarán en Documentos y "
+                "quedarán en cola para la extracción de evidencia existente."
+            ),
+        }
+
+    @app.get("/api/papers/status")
+    def papers_status(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        manager: PapersManager = request.app.state.papers
+        return paper_status_payload(settings, manager)
+
+    @app.get("/api/papers/statistics")
+    def papers_statistics(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        return paper_statistics(settings)
+
+    @app.get("/api/papers/report")
+    def papers_report(
+        request: Request,
+        authorization: str | None = Header(None),
+        output: str = Query("json", alias="format", max_length=10),
+    ):
+        _current_user(request, authorization)
+        if output == "csv":
+            content = paper_report_csv(settings)
+            return Response(
+                content=content,
+                media_type="text/csv; charset=utf-8",
+                headers={
+                    "Content-Disposition": 'attachment; filename="papers_oa.csv"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        if output != "json":
+            raise HTTPException(
+                status_code=422, detail="Formato de reporte no válido: usa json o csv."
+            )
+        return paper_report_payload(settings)
 
     # ------------------------------------------------------------------ model
     @app.get("/api/model/status")

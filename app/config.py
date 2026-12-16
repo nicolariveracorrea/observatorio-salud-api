@@ -155,6 +155,29 @@ class Settings:
     # La evidencia documental solo entra al modelo si está aprobada por una
     # persona y cumple los umbrales de cobertura de training.py.
     model_evidence: bool = field(default_factory=lambda: _env_bool("OBS_MODEL_EVIDENCE", False))
+    # Recuperación de papers open access desde fuentes oficiales (Europe PMC
+    # REST / PMC OA; Crossref/OpenAlex solo metadatos). Solo texto completo OA
+    # verificado se guarda en Documentos; nunca se descargan paywalls.
+    papers_enabled: bool = field(default_factory=lambda: _env_bool("OBS_PAPERS_ENABLED", True))
+    papers_max_results_per_query: int = field(
+        default_factory=lambda: _env_int("OBS_PAPERS_MAX_RESULTS_PER_QUERY", 3)
+    )
+    papers_max_downloads: int = field(
+        default_factory=lambda: _env_int("OBS_PAPERS_MAX_DOWNLOADS", 5)
+    )
+    papers_timeout_seconds: int = field(
+        default_factory=lambda: _env_int("OBS_PAPERS_TIMEOUT_SECONDS", 40)
+    )
+    papers_request_interval_ms: int = field(
+        default_factory=lambda: _env_int("OBS_PAPERS_REQUEST_INTERVAL_MS", 500)
+    )
+    papers_user_agent: str = field(
+        default_factory=lambda: (
+            os.getenv("OBS_PAPERS_USER_AGENT")
+            or "ObservatorioSaludTerritorial/1.0 (open-access recovery; "
+            "+https://nicolariveracorrea.github.io/observatorio-salud-pwa/)"
+        ).strip()
+    )
     model_artifact_dir: Path | None = None
     model_active_summary_path: Path | None = None
 
@@ -215,6 +238,14 @@ class Settings:
         self.evidence_interval_minutes = max(1, int(self.evidence_interval_minutes))
         self.evidence_auto_approve_min_confidence = max(
             0, min(100, int(self.evidence_auto_approve_min_confidence))
+        )
+        self.papers_max_results_per_query = max(
+            1, min(10, int(self.papers_max_results_per_query))
+        )
+        self.papers_max_downloads = max(1, min(20, int(self.papers_max_downloads)))
+        self.papers_timeout_seconds = max(5, min(120, int(self.papers_timeout_seconds)))
+        self.papers_request_interval_ms = max(
+            0, min(10_000, int(self.papers_request_interval_ms))
         )
 
     def ensure_dirs(self) -> None:

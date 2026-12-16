@@ -47,6 +47,19 @@ services:
         value: "1"
       - key: OBS_EVIDENCE_AUTO_APPROVE_MIN_CONFIDENCE
         value: "80"
+      # Recuperación de papers open access oficiales (Europe PMC REST/PMC OA).
+      # Solo guarda textos completos OA validados; sin paywalls. En Render free
+      # el disco es efímero y el servicio se duerme por inactividad.
+      - key: OBS_PAPERS_ENABLED
+        value: "1"
+      - key: OBS_PAPERS_MAX_RESULTS_PER_QUERY
+        value: "3"
+      - key: OBS_PAPERS_MAX_DOWNLOADS
+        value: "5"
+      - key: OBS_PAPERS_TIMEOUT_SECONDS
+        value: "40"
+      - key: OBS_PAPERS_REQUEST_INTERVAL_MS
+        value: "500"
       # Reentrenamiento automático con el panel estructurado versionado.
       - key: OBS_MODEL_AUTOTRAIN
         value: "1"

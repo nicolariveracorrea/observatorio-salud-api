@@ -93,7 +93,13 @@ CREATE TABLE IF NOT EXISTS documents (
     storage_name TEXT NOT NULL,
     notes TEXT NOT NULL DEFAULT '',
     uploaded_by INTEGER NOT NULL REFERENCES users(id),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_url TEXT NOT NULL DEFAULT '',
+    license TEXT NOT NULL DEFAULT '',
+    doi TEXT NOT NULL DEFAULT '',
+    pmid TEXT NOT NULL DEFAULT '',
+    pmcid TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_docs_created ON documents(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_docs_sha ON documents(sha256);
@@ -162,6 +168,85 @@ CREATE TABLE IF NOT EXISTS evidence_runs (
     created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evidence_runs_started ON evidence_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS papers (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL DEFAULT '',
+    doi TEXT NOT NULL DEFAULT '',
+    pmid TEXT NOT NULL DEFAULT '',
+    pmcid TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    journal TEXT NOT NULL DEFAULT '',
+    license TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    fulltext_url TEXT NOT NULL DEFAULT '',
+    discovered_via TEXT NOT NULL DEFAULT '',
+    query_name TEXT NOT NULL DEFAULT '',
+    query_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'discovered'
+        CHECK (status IN ('discovered', 'downloading', 'downloaded', 'processing',
+                          'extracted', 'abstract_only', 'duplicate', 'error')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    error_code TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+    abstract TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    downloaded_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
+CREATE INDEX IF NOT EXISTS idx_papers_pmid ON papers(pmid);
+CREATE INDEX IF NOT EXISTS idx_papers_pmcid ON papers(pmcid);
+CREATE INDEX IF NOT EXISTS idx_papers_sha ON papers(sha256);
+CREATE INDEX IF NOT EXISTS idx_papers_status ON papers(status);
+CREATE INDEX IF NOT EXISTS idx_papers_document ON papers(document_id);
+
+CREATE TABLE IF NOT EXISTS paper_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'error')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    found INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    complete INTEGER NOT NULL DEFAULT 0,
+    abstract_only INTEGER NOT NULL DEFAULT 0,
+    duplicates INTEGER NOT NULL DEFAULT 0,
+    errors_count INTEGER NOT NULL DEFAULT 0,
+    documents_created INTEGER NOT NULL DEFAULT 0,
+    queries_json TEXT NOT NULL DEFAULT '',
+    sources_json TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paper_runs_started ON paper_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS paper_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    http_status INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_paper_attempts_paper ON paper_attempts(paper_id);
+CREATE INDEX IF NOT EXISTS idx_paper_attempts_run ON paper_attempts(run_id);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,6 +349,17 @@ EVIDENCE_RECORD_MIGRATIONS = {
     "auto_rule": "TEXT NOT NULL DEFAULT ''",
 }
 
+# Procedencia de documentos recuperados de fuentes open access (v6). Se añaden
+# de forma aditiva para no perder documentos existentes.
+DOCUMENT_MIGRATIONS = {
+    "source": "TEXT NOT NULL DEFAULT ''",
+    "source_url": "TEXT NOT NULL DEFAULT ''",
+    "license": "TEXT NOT NULL DEFAULT ''",
+    "doi": "TEXT NOT NULL DEFAULT ''",
+    "pmid": "TEXT NOT NULL DEFAULT ''",
+    "pmcid": "TEXT NOT NULL DEFAULT ''",
+}
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -305,10 +401,17 @@ def init_db(settings: Settings) -> None:
             "CREATE INDEX IF NOT EXISTS idx_evidence_auto "
             "ON evidence_records(auto_approved, status)"
         )
-        # Migración aditiva v4→v5: estado por documento/ejecuciones y
-        # auto-aprobación. Las tablas nuevas usan CREATE IF NOT EXISTS y no
-        # borran datos previos.
-        conn.execute("PRAGMA user_version = 5")
+        # Migración aditiva v5→v6: procedencia OA en documents y tablas papers,
+        # paper_runs y paper_attempts. No borra datos previos.
+        document_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(documents)")
+        }
+        for name, ddl in DOCUMENT_MIGRATIONS.items():
+            if name not in document_columns:
+                conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_pmcid ON documents(pmcid)")
+        conn.execute("PRAGMA user_version = 6")
 
 
 def seed_admin(settings: Settings) -> None:
