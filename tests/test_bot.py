@@ -31,6 +31,7 @@ def settings(tmp_path: Path) -> Settings:
         admin_name="Admin de prueba",
         bot_enabled=True,
         bot_autorun=False,
+        evidence_autorun=False,
         nvidia_api_key=FAKE_KEY,
         nvidia_model="test/modelo",
         nvidia_fallback_model="test/respaldo",
@@ -271,8 +272,14 @@ def test_bot_autosaves_documents_and_is_idempotent(
         statuses = {
             row["status"] for row in conn.execute("SELECT status FROM bot_findings").fetchall()
         }
+        queued = conn.execute(
+            """SELECT COUNT(*) AS n FROM evidence_document_state
+               WHERE status = 'pendiente' AND needs_extraction = 1"""
+        ).fetchone()["n"]
     assert len(docs) == 2
     assert statuses == {"guardado"}
+    # Cada hallazgo guardado por el bot queda marcado para extracción automática.
+    assert queued == 2
     for doc in docs:
         assert doc["title"].startswith("Radar: ")
         assert doc["authors"] == "Radar del bot · PubMed/Google News"

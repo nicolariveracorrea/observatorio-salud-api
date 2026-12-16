@@ -34,6 +34,12 @@ services:
         value: "8"
       - key: OBS_BOT_AUTORUN
         value: "1"
+      # Extracción automática de evidencia de papers/hallazgos en Documentos.
+      # Crea registros pendientes; nunca aprueba sin revisión humana.
+      - key: OBS_EVIDENCE_AUTORUN
+        value: "1"
+      - key: OBS_EVIDENCE_INTERVAL_MINUTES
+        value: "60"
       # Reentrenamiento automático con el panel estructurado versionado.
       - key: OBS_MODEL_AUTOTRAIN
         value: "1"
@@ -44,6 +50,6 @@ services:
       - key: OBS_MODEL_FAST
         value: "0"
       # Los papers crudos no entrenan. Solo la evidencia aprobada con cobertura
-      # suficiente se usa si esta opción está en 1.
+      # suficiente (>=20 registros y >=10 territorios) se usa si esta opción está en 1.
       - key: OBS_MODEL_EVIDENCE
-        value: "0"
+        value: "1"

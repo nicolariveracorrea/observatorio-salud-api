@@ -28,6 +28,8 @@ def client(tmp_path: Path):
         model_fast=True,
         model_autotrain=False,
         model_evidence=False,
+        evidence_autorun=False,
+        bot_autorun=False,
     )
     app = create_app(settings)
     with TestClient(app) as test_client:

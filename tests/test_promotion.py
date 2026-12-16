@@ -55,6 +55,7 @@ def make_settings(tmp_path: Path, autopromote: bool = True) -> Settings:
         model_summary_path=BASE_SUMMARY_PATH,
         model_autopromote=autopromote,
         model_autotrain=False,
+        evidence_autorun=False,
         model_fast=True,
     )
 

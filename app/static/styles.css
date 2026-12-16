@@ -252,6 +252,22 @@ tbody tr:hover{background:#fbfcfe}
 .evidence-form fieldset{border:0;padding:0;margin:0;min-width:0}
 .evidence-form label{margin-bottom:10px}
 .evidence-form .note{margin-top:2px}
+.doc-ev-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.doc-ev-error{font-size:11px;line-height:1.45;color:#9b3320;background:#fff4f1;border:1px solid #f2d1c8;border-radius:5px;padding:5px 7px;overflow-wrap:anywhere}
+.ev-inline-status{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);background:#f8fafd;border:1px solid var(--line);border-radius:7px;padding:8px 10px;margin-bottom:12px;overflow-wrap:anywhere}
+.ev-batch-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.ev-batch-grid>div{border:1px solid var(--line);border-radius:7px;padding:9px 10px;background:#fbfcfe;min-width:0}
+.ev-batch-grid small{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:700}
+.ev-batch-grid b{display:block;font-size:19px;line-height:1.2;margin:3px 0 1px;color:#243449;font-variant-numeric:tabular-nums}
+.ev-batch-grid span{display:block;font-size:10.5px;color:var(--muted);overflow-wrap:anywhere}
+.ev-batch-line{font-size:11.5px;line-height:1.55;color:#46566c;margin-top:8px;overflow-wrap:anywhere}
+.ev-batch-line b{color:#2b3b50}
+.ev-bulk{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:#fbfcfe;margin-bottom:12px}
+.ev-bulk .actions{margin-left:auto}
+.ev-check{display:flex;align-items:center;gap:6px;margin:0;font-size:11.5px;font-weight:650;color:#40506a}
+.ev-check input,.ev-select{width:auto;padding:0;margin:0;accent-color:var(--blue);flex:none}
+.ev-select{width:16px;height:16px;cursor:pointer}
+.evidence-source .ev-select{margin-right:1px}
 
 @media(max-width:1100px){
   .grid.k4{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -283,6 +299,10 @@ tbody tr:hover{background:#fbfcfe}
   .ev-field,.ev-field select{width:100%}
   .evidence-foot{align-items:flex-start}
   .evidence-confidence{white-space:normal}
+  .ev-bulk{align-items:flex-start}
+  .ev-bulk .actions{margin-left:0;width:100%}
+  .ev-bulk .actions .btn{flex:1}
+  .ev-batch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
 @media(max-width:640px){

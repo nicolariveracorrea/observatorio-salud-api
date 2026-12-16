@@ -283,6 +283,66 @@ def build_evidence_feature(settings: Settings) -> EvidenceFeature:
     )
 
 
+def evidence_progress(settings: Settings) -> dict[str, Any]:
+    """Progreso actual de evidencia aprobada frente a los umbrales del modelo.
+
+    Usa exactamente los mismos criterios que ``build_evidence_feature`` para
+    contar territorios utilizables, pero sin construir el feature ni cambiar
+    la decisión de una corrida ya guardada.
+    """
+    init_db(settings)
+    with db(settings) as conn:
+        rows = conn.execute(
+            """SELECT territory, year, effect_direction, confidence
+               FROM evidence_records WHERE status = 'aprobado'"""
+        ).fetchall()
+    approved = len(rows)
+    territories: set[str] = set()
+    directional = 0
+    for row in rows:
+        code = resolve_department(row["territory"])
+        if not code or row["year"] is None:
+            continue
+        if DIRECTION_WEIGHT.get(str(row["effect_direction"])) is None:
+            continue
+        weight = max(0, min(100, int(row["confidence"] or 0))) / 100.0
+        if weight <= 0:
+            continue
+        territories.add(code)
+        directional += 1
+    meets = approved >= EVIDENCE_MIN_RECORDS and len(territories) >= EVIDENCE_MIN_TERRITORIES
+    if not settings.model_evidence:
+        reason = "OBS_MODEL_EVIDENCE=0: el feature de evidencia está deshabilitado."
+    elif not meets:
+        missing = []
+        if approved < EVIDENCE_MIN_RECORDS:
+            missing.append(
+                f"faltan {EVIDENCE_MIN_RECORDS - approved} registro(s) aprobado(s)"
+            )
+        if len(territories) < EVIDENCE_MIN_TERRITORIES:
+            missing.append(
+                f"faltan {EVIDENCE_MIN_TERRITORIES - len(territories)} territorio(s) con evidencia utilizable"
+            )
+        reason = "Umbrales no alcanzados: " + " y ".join(missing) + "."
+    else:
+        reason = (
+            "Umbrales alcanzados: la próxima corrida puede usar evidence_score "
+            "si la evidencia cae en el panel."
+        )
+    return {
+        "enabled": bool(settings.model_evidence),
+        "approved_records": approved,
+        "required_records": EVIDENCE_MIN_RECORDS,
+        "records_remaining": max(0, EVIDENCE_MIN_RECORDS - approved),
+        "territories": len(territories),
+        "required_territories": EVIDENCE_MIN_TERRITORIES,
+        "territories_remaining": max(0, EVIDENCE_MIN_TERRITORIES - len(territories)),
+        "directional_records": directional,
+        "meets_thresholds": meets,
+        "reason": reason,
+    }
+
+
 def evidence_summary(feature: EvidenceFeature) -> dict[str, Any]:
     """Bloque auditable que se guarda en ``summary_json`` de cada corrida."""
     return {

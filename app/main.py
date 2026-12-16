@@ -46,15 +46,29 @@ from .db import db, init_db, now_iso, seed_admin
 from .evidence import (
     EFFECT_DIRECTIONS,
     EVIDENCE_STATUSES,
+    EvidenceBusyError,
     EvidenceError,
     EvidenceModelError,
     EvidenceUnavailableError,
+    EvidenceUnreadableError,
+    EvidenceUnsupportedError,
+    EvidenceManager,
+    SUPPORTED_SUFFIXES,
+    approve_pending_bulk as approve_evidence_bulk,
+    claim_document as claim_evidence_document,
     counts as evidence_counts,
+    document_state_counts as evidence_document_counts,
     export_csv as evidence_csv,
     extract_document_evidence as run_evidence_extraction,
+    finish_document_error as finish_evidence_document_error,
+    finish_document_success as finish_evidence_document_success,
     get_record as get_evidence_record,
+    latest_evidence_run,
     list_records as list_evidence_records,
+    mark_stale_evidence_runs,
     normalize_territory as normalize_evidence_territory,
+    queue_document_conn as queue_evidence_document_conn,
+    recover_stale_evidence,
     save_extraction as save_evidence_extraction,
     update_record as update_evidence_record,
 )
@@ -73,6 +87,7 @@ from .training import (
     TrainingBusyError,
     TrainingManager,
     TrainingUnavailableError,
+    evidence_progress,
     latest_model_run,
     list_model_runs,
     mark_stale_model_runs,
@@ -137,6 +152,19 @@ class EvidencePatchIn(BaseModel):
     quote: str | None = None
     confidence: int | None = None
     review_notes: str | None = None
+
+
+class EvidenceBulkApproveIn(BaseModel):
+    """Aprobación en bloque con confirmación explícita y solo de pendientes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[int] = []
+    all_visible: bool = False
+    territory: str | None = None
+    document_id: str | None = None
+    review_notes: str | None = None
+    confirm: bool = False
 
 
 def _now() -> str:
@@ -272,6 +300,10 @@ def _document_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "uploaded_by": data["uploaded_by"],
         "uploader_name": data.get("uploader_name", ""),
         "created_at": data["created_at"],
+        "evidence_status": data.get("evidence_status"),
+        "evidence_error": data.get("evidence_error", ""),
+        "evidence_attempts": data.get("evidence_attempts", 0),
+        "evidence_records": data.get("evidence_records", 0),
     }
 
 
@@ -339,6 +371,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     settings = settings_override or Settings.from_env()
     bot_manager = BotManager(settings)
     training_manager = TrainingManager(settings)
+    evidence_manager = EvidenceManager(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -347,6 +380,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         seed_admin(settings)
         mark_stale_runs(settings)
         mark_stale_model_runs(settings)
+        mark_stale_evidence_runs(settings)
+        recover_stale_evidence(settings)
         try:
             # Candidatos creados antes de la promoción automática: si cumplen
             # los guardrails, se promueven al arrancar sin intervención humana.
@@ -360,13 +395,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.bot = bot_manager
         app.state.training = training_manager
+        app.state.evidence = evidence_manager
         bot_manager.start_autorun()
         training_manager.start_autorun()
+        evidence_manager.start_autorun()
         try:
             yield
         finally:
             await bot_manager.shutdown()
             await training_manager.shutdown()
+            await evidence_manager.shutdown()
 
     app = FastAPI(
         title=settings.app_name,
@@ -379,6 +417,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.bot = bot_manager
     app.state.training = training_manager
+    app.state.evidence = evidence_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -440,6 +479,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "env": settings.env,
             "database": database,
             "radar_interval_minutes": settings.bot_interval_minutes,
+            "evidence_autorun": bool(settings.evidence_autorun),
+            "evidence_interval_minutes": settings.evidence_interval_minutes,
             "time": _now(),
         }
 
@@ -553,6 +594,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             evidence = evidence_counts(settings)
             counts["evidence_pending"] = evidence["pendiente"]
             counts["evidence_approved"] = evidence["aprobado"]
+            doc_evidence = evidence_document_counts(settings)
+            counts["evidence_documents_pending"] = doc_evidence["queued_for_extraction"]
+            counts["evidence_documents_errors"] = doc_evidence["error"]
             last_dataset = conn.execute(
                 """SELECT d.*, u.name AS uploader_name FROM datasets d
                    LEFT JOIN users u ON u.id = d.uploaded_by
@@ -820,8 +864,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         params.append(limit)
         with db(settings) as conn:
             rows = conn.execute(
-                f"""SELECT d.*, u.name AS uploader_name FROM documents d
+                f"""SELECT d.*, u.name AS uploader_name,
+                           s.status AS evidence_status, s.last_error AS evidence_error,
+                           s.attempts AS evidence_attempts,
+                           (SELECT COUNT(*) FROM evidence_records e
+                            WHERE e.document_id = d.id) AS evidence_records
+                    FROM documents d
                     LEFT JOIN users u ON u.id = d.uploaded_by
+                    LEFT JOIN evidence_document_state s ON s.document_id = d.id
                     {where} ORDER BY d.created_at DESC LIMIT ?""",
                 params,
             ).fetchall()
@@ -888,23 +938,53 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                         now_iso(),
                     ),
                 )
+                queue_evidence_document_conn(conn, document_id)
                 _audit(
                     conn,
                     user["id"],
                     "document.upload",
                     "documento",
                     document_id,
-                    f"{filename} · {stored.size} bytes",
+                    f"{filename} · {stored.size} bytes · en cola de evidencia",
                     _client_ip(request),
                 )
                 row = conn.execute(
-                    """SELECT d.*, u.name AS uploader_name FROM documents d
-                       LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.id = ?""",
+                    """SELECT d.*, u.name AS uploader_name,
+                              s.status AS evidence_status, s.last_error AS evidence_error,
+                              s.attempts AS evidence_attempts,
+                              (SELECT COUNT(*) FROM evidence_records e
+                               WHERE e.document_id = d.id) AS evidence_records
+                       FROM documents d
+                       LEFT JOIN users u ON u.id = d.uploaded_by
+                       LEFT JOIN evidence_document_state s ON s.document_id = d.id
+                       WHERE d.id = ?""",
                     (document_id,),
                 ).fetchone()
         except Exception:
             delete_stored(settings, stored.storage_name)
             raise
+        # Si es viable, la extracción arranca en segundo plano; si hay otra
+        # en curso o falta la clave, el documento queda pendiente para el
+        # scheduler o el botón del panel.
+        suffix = Path(filename).suffix.lower()
+        if (
+            settings.evidence_autorun
+            and settings.nvidia_api_key
+            and suffix in SUPPORTED_SUFFIXES
+        ):
+            manager: EvidenceManager = request.app.state.evidence
+            if not manager.running:
+                try:
+                    manager.start(
+                        trigger="upload",
+                        user_id=user["id"],
+                        ip=_client_ip(request),
+                        document_ids=[document_id],
+                    )
+                except EvidenceBusyError:
+                    pass
+                except Exception:  # noqa: BLE001 - la subida ya quedó guardada
+                    log.exception("No se pudo lanzar la extracción en segundo plano")
         return _document_row(row)
 
     @app.get("/api/documents/{document_id}/download")
@@ -956,14 +1036,29 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     ):
         user = _current_user(request, authorization)
         _require_role(user, "analista")
+        manager: EvidenceManager = request.app.state.evidence
+        if manager.running:
+            raise HTTPException(
+                status_code=409,
+                detail="Ya hay una extracción de evidencia en curso. Espera a que termine.",
+            )
         with db(settings) as conn:
             row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Documento no encontrado.")
         document = dict(row)
+        if not claim_evidence_document(settings, document_id):
+            raise HTTPException(
+                status_code=409,
+                detail="El documento ya se está procesando. Espera a que termine.",
+            )
         try:
             result = await run_evidence_extraction(settings, document)
         except EvidenceError as exc:  # noqa: BLE001 - error controlado del pipeline
+            permanent = isinstance(exc, (EvidenceUnreadableError, EvidenceUnsupportedError))
+            finish_evidence_document_error(
+                settings, document_id, str(exc), permanent=permanent
+            )
             with db(settings) as conn:
                 _audit(
                     conn,
@@ -981,8 +1076,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             else:
                 status_code = 422
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        except Exception:
+            finish_evidence_document_error(
+                settings, document_id, "Error inesperado al extraer evidencia.", permanent=False
+            )
+            raise
 
         created, replaced = save_evidence_extraction(settings, document_id, result)
+        finish_evidence_document_success(
+            settings, document_id, created=created, model=result.model
+        )
         if created:
             message = (
                 f"{created} registro(s) pendiente(s) de revisión. "
@@ -1016,6 +1119,144 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "pages": result.pages,
             "truncated": result.truncated,
         }
+
+    @app.get("/api/evidence/status")
+    def evidence_status(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        manager: EvidenceManager = request.app.state.evidence
+        return {
+            "records": evidence_counts(settings),
+            "documents": evidence_document_counts(settings),
+            "run": latest_evidence_run(settings),
+            "running": manager.running,
+            "run_id": manager.run_id,
+            "autorun": bool(settings.evidence_autorun),
+            "interval_minutes": settings.evidence_interval_minutes,
+            "next_run": manager.next_run_at(),
+            "model": evidence_progress(settings),
+            "nvidia_configured": bool(settings.nvidia_api_key),
+        }
+
+    @app.post("/api/evidence/extract-all", status_code=202)
+    async def extract_all_evidence(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        manager: EvidenceManager = request.app.state.evidence
+        if not settings.nvidia_api_key:
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "evidence.extract_all",
+                    "evidencia",
+                    "batch",
+                    "error: falta OBS_NVIDIA_API_KEY",
+                    _client_ip(request),
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "La extracción no está configurada: falta OBS_NVIDIA_API_KEY en el servidor."
+                ),
+            )
+        try:
+            run_id = manager.start(
+                trigger="manual", user_id=user["id"], ip=_client_ip(request)
+            )
+        except EvidenceBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if run_id is None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "run_id": None,
+                    "status": "sin_pendientes",
+                    "pending": 0,
+                    "message": "No hay documentos pendientes de extracción.",
+                },
+            )
+        documents = evidence_document_counts(settings)
+        return {
+            "run_id": run_id,
+            "status": "running",
+            "pending": documents["queued_for_extraction"],
+            "message": (
+                "Extracción de evidencia iniciada en segundo plano. "
+                "Solo se crean registros pendientes de revisión humana."
+            ),
+        }
+
+    @app.post("/api/evidence/approve-bulk")
+    def approve_evidence_bulk_endpoint(
+        payload: EvidenceBulkApproveIn,
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        if not payload.confirm:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "La aprobación en bloque requiere confirmación explícita "
+                    "(confirm=true). No es automática."
+                ),
+            )
+        if payload.ids and payload.all_visible:
+            raise HTTPException(
+                status_code=422,
+                detail="Usa ids o all_visible, no ambos a la vez.",
+            )
+        if not payload.ids and not payload.all_visible:
+            raise HTTPException(
+                status_code=422,
+                detail="Indica los registros (ids) o all_visible=true para aprobar.",
+            )
+        territory_value = ""
+        if payload.territory and payload.territory.strip():
+            territory_value = normalize_evidence_territory(payload.territory)
+        document_id = (payload.document_id or "").strip()[:80]
+        try:
+            result = approve_evidence_bulk(
+                settings,
+                reviewer_id=user["id"],
+                ids=payload.ids,
+                all_visible=payload.all_visible,
+                territory=territory_value,
+                document_id=document_id,
+                review_notes=payload.review_notes or "",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        detail = f"{result['approved']} aprobado(s) en bloque"
+        if payload.all_visible:
+            detail += (
+                f" · filtros territorio={territory_value or 'todos'} "
+                f"documento={document_id or 'todos'}"
+            )
+        else:
+            shown = ",".join(str(value) for value in result["approved_ids"][:60])
+            detail += f" · ids={shown}"
+        note = (payload.review_notes or "").strip()
+        if note:
+            detail += f" · nota={note[:200]}"
+        with db(settings) as conn:
+            _audit(
+                conn,
+                user["id"],
+                "evidence.bulk_approve",
+                "evidencia",
+                "bulk",
+                detail,
+                _client_ip(request),
+            )
+        return result
 
     @app.get("/api/evidence")
     def list_evidence(
@@ -1156,6 +1397,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "autotrain": bool(settings.model_autotrain),
             "autopromote": bool(settings.model_autopromote),
             "evidence_enabled": bool(settings.model_evidence),
+            "evidence": evidence_progress(settings),
             "interval_hours": settings.model_interval_hours,
             "running": manager.running,
             "run_id": manager.run_id,

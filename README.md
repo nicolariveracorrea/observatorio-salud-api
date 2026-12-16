@@ -1,6 +1,6 @@
 # Backend del Observatorio de Salud Territorial
 
-API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **pipeline de evidencia documental** que extrae registros estructurados de PDF/DOCX/TXT con NVIDIA, exige aprobación humana y, solo si se habilita, puede aportar un feature al reentrenamiento. El **reentrenamiento automático con el panel estructurado versionado** genera versiones candidatas con validación temporal y una **promoción automática con guardrails** de la ficha activa del backend/PWA. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
+API y panel administrativo para centralizar los datos, los documentos de vigilancia y el estado del modelo del Observatorio. Incluye un radar de evidencia que busca publicaciones y noticias de forma autónoma, las resume para revisión humana y no altera el modelo predictivo. También incluye un **pipeline de evidencia documental** que extrae registros estructurados de PDF/DOCX/TXT con NVIDIA, se ejecuta en lote y en segundo plano sobre todos los documentos pendientes (con auto-run configurable y estado por documento), exige aprobación humana —individual o en bloque con confirmación explícita— y, solo si se habilita, puede aportar un feature al reentrenamiento. El **reentrenamiento automático con el panel estructurado versionado** genera versiones candidatas con validación temporal y una **promoción automática con guardrails** de la ficha activa del backend/PWA. Está pensado para que el equipo de la doctora pueda cargar información desde un navegador, con usuarios y roles, sin depender de una carpeta local.
 
 > **Principio de honestidad:** un paper crudo **nunca es una fila del modelo**. La extracción documental es automática y puede equivocarse; solo los registros **aprobados por una persona** pueden alimentar el feature opcional `evidence_score`, y solo si `OBS_MODEL_EVIDENCE=1` y se cumplen los umbrales de cobertura. Los datasets cargados **no cambian automáticamente** el dashboard público. Cada corrida del modelo es un **candidato**. La promoción automática solo reemplaza la **ficha activa del backend/PWA** si no degrada la persistencia y mejora el mejor AUC ambiental; el **dashboard estático y el índice no se regeneran solos**. El bot de evidencia solo busca, resume y guarda hallazgos para revisión.
 
@@ -11,8 +11,9 @@ API y panel administrativo para centralizar los datos, los documentos de vigilan
 - Roles `admin`, `analista` y `lector`.
 - Carga de datasets CSV/XLSX con validación por fila y detección de duplicados.
 - Carga y descarga de documentos (PDF, DOCX, TXT, CSV e imágenes) con metadatos.
-- Extracción de evidencia estructurada desde PDF/DOCX/TXT con NVIDIA, revisión humana (aprobar/rechazar/editar), auditoría y exportación CSV de lo aprobado.
-- Feature opcional `evidence_score` para el reentrenamiento, construido solo con evidencia aprobada y sujeto a umbrales de cobertura (`OBS_MODEL_EVIDENCE`).
+- Extracción de evidencia estructurada desde PDF/DOCX/TXT con NVIDIA, individual o en lote en segundo plano (`POST /api/evidence/extract-all`), con auto-run (`OBS_EVIDENCE_AUTORUN`), estado/errores por documento y deduplicación.
+- Revisión humana (aprobar/rechazar/editar), aprobación en bloque con confirmación explícita (`POST /api/evidence/approve-bulk`), auditoría y exportación CSV de lo aprobado. Nunca se auto-aprueba.
+- Feature opcional `evidence_score` para el reentrenamiento, construido solo con evidencia aprobada y sujeto a umbrales de cobertura (`OBS_MODEL_EVIDENCE=1`, ≥20 registros aprobados y ≥10 territorios). La UI de Modelo/Evidencia muestra el progreso actual y cuánto falta para los umbrales.
 - Estado del modelo leído desde `13_Auditoria_Predictiva/resultados/resumen.json`, con copia de respaldo versionada.
 - Reentrenamiento automático cada 24 h (configurable) y botón manual para administradores; versiones candidatas con AUC, F1, R², MAE y artefacto `.joblib`, con promoción automática de la ficha activa bajo guardrails.
 - Radar de evidencia: PubMed y Google News, resumen automático con NVIDIA, autoguardado de cada hallazgo en Documentos y revisión humana.
@@ -107,9 +108,12 @@ El primer usuario se crea como `admin`. Los usuarios nuevos se crean desde **Usu
 | POST | `/api/documents` | analista | Sube un documento. |
 | GET | `/api/documents/{id}/download` | autenticado | Descarga el archivo. |
 | DELETE | `/api/documents/{id}` | admin | Elimina el documento. |
-| POST | `/api/documents/{id}/extract-evidence` | analista | Extrae registros pendientes desde PDF/DOCX/TXT; `422` si no se puede leer. |
+| POST | `/api/documents/{id}/extract-evidence` | analista | Extrae registros pendientes desde PDF/DOCX/TXT; `422` si no se puede leer, `502` si el JSON es inválido, `503` sin NVIDIA y `409` si ya hay una extracción en curso. |
+| POST | `/api/evidence/extract-all` | analista | Lanza la extracción en lote en segundo plano de todos los documentos pendientes; `202` si arranca, `200` si no hay pendientes, `409` si ya hay una extracción en curso, `503` sin `OBS_NVIDIA_API_KEY`. |
+| GET | `/api/evidence/status` | autenticado | Estado de la cola: última ejecución, documentos pendientes/procesados/errores, registros por estado, progreso hacia 20/10 y configuración del auto-run. |
 | GET | `/api/evidence` | autenticado | Lista evidencia con `status`, `territory`, `document_id`, `limit` y `offset`. |
 | PATCH | `/api/evidence/{id}` | analista | Aprueba, rechaza o edita campos y nota de revisión; audita `evidence.review`. |
+| POST | `/api/evidence/approve-bulk` | analista | Aprueba en bloque varios pendientes (`ids`) o todos los pendientes visibles del filtro (`all_visible`); exige `confirm=true`, solo afecta `pendiente` y audita `evidence.bulk_approve`. |
 | GET | `/api/evidence/export?status=aprobado` | autenticado | CSV UTF-8 de evidencia; por defecto solo aprobada. |
 | GET | `/api/model/status` | autenticado | Métricas del modelo activo y estado del reentrenamiento. |
 | GET | `/api/model/runs` | autenticado | Historial de corridas candidatas. |
@@ -157,15 +161,15 @@ Este flujo es distinto de la biblioteca de Documentos y del radar. El radar busc
 
 ### Flujo
 
-1. Un analista sube un PDF, DOCX, TXT, MD o CSV a **Documentos**.
-2. Pulsa **Extraer evidencia**. El backend lee el texto y pide a NVIDIA un JSON estricto con hasta 8 registros.
-3. Cada registro se guarda en `evidence_records` con estado `pendiente`, `raw_json`, modelo y fecha. Una nueva extracción del mismo documento reemplaza solo los pendientes anteriores; no toca aprobados ni rechazados.
-4. Una persona revisa en **Evidencia**, corrige campos, aprueba o rechaza y deja una nota. La acción queda auditada como `evidence.review`.
+1. Un analista sube un PDF, DOCX, TXT, MD o CSV a **Documentos**. El documento queda marcado con estado `pendiente` para extracción automática; si hay clave NVIDIA y el auto-run está activo, se dispara una extracción en segundo plano. Los hallazgos que guarda el radar del bot también quedan marcados para el scheduler.
+2. El scheduler (`OBS_EVIDENCE_AUTORUN=1`, por defecto; revisa cada 30 s y respeta `OBS_EVIDENCE_INTERVAL_MINUTES=60` para reintentos) detecta documentos sin procesar al arrancar/despertar y los extrae. También se puede lanzar todo con **Extraer evidencia de todos** (`POST /api/evidence/extract-all`), que corre en segundo plano y devuelve `409` si ya hay una extracción en curso. Una extracción individual sigue disponible por documento.
+3. El backend lee el texto y pide a NVIDIA un JSON estricto con hasta 8 registros. Cada registro se guarda en `evidence_records` con estado `pendiente`, `raw_json`, modelo y fecha. Una nueva extracción del mismo documento reemplaza solo los pendientes anteriores; no toca aprobados ni rechazados. Cada documento guarda estado, intentos y último error en `evidence_document_state`; los errores permanentes (PDF sin texto, formato no soportado) y los documentos con registros rechazados no se reprocesan automáticamente, y los errores transitorios tienen un tope de intentos (`AUTO_MAX_ATTEMPTS=3`).
+4. Una persona revisa en **Evidencia**, corrige campos, aprueba o rechaza y deja una nota; la acción queda auditada como `evidence.review`. Para agilizar la revisión existe la **aprobación en bloque** de pendientes seleccionados o de todos los visibles, con confirmación explícita en la UI y `confirm=true` en la API; solo transiciona `pendiente → aprobado`, deja revisor/fecha y audita `evidence.bulk_approve`. Nunca se auto-aprueba.
 5. Solo los registros `aprobado` pueden exportarse como CSV y, si se habilita, alimentar el feature `evidence_score` del modelo.
 
 Campos extraídos: territorio/departamento, año, tipo de estudio, exposición, desenlace, dirección del efecto (`aumenta`, `disminuye`, `sin_efecto`, `mixto`, `no_especificado`), tamaño de efecto, unidad, IC95 inferior/superior, población, hallazgo clave, cita textual corta y confianza 0–100. El detalle original del modelo se conserva en `raw_json`.
 
-La tabla `evidence_records` se crea con `CREATE TABLE IF NOT EXISTS` al arrancar. En una base existente la migración es aditiva (no borra datos) y deja `PRAGMA user_version = 3`; los registros se eliminan en cascada si se borra su documento.
+Las tablas `evidence_records`, `evidence_document_state` y `evidence_runs` se crean con `CREATE TABLE IF NOT EXISTS` al arrancar. En una base existente la migración es aditiva (no borra datos) y deja `PRAGMA user_version = 4`; los registros y el estado se eliminan en cascada si se borra su documento. La información de estado por documento también se expone en `GET /api/documents` (`evidence_status`, `evidence_error`, `evidence_attempts`, `evidence_records`).
 
 ### Lectura de archivos y límites
 
@@ -175,19 +179,22 @@ La tabla `evidence_records` se crea con `CREATE TABLE IF NOT EXISTS` al arrancar
 - **Imágenes u otros formatos:** `422` con la lista de formatos soportados.
 - El texto se recorta para el prompt (28 000 caracteres) y se avisa en `warnings` si el documento fue truncado.
 - El texto del documento se trata como **datos, no instrucciones**. El prompt prohíbe inventar cifras, años, territorios, citas o IC95.
-- Si falta `OBS_NVIDIA_API_KEY`, responde `503`. Si el modelo no devuelve JSON válido, responde `502`. En ambos casos no se guardan registros de relleno.
-- Si el modelo devuelve `{"records": []}`, la extracción termina con `created=0` y un mensaje explícito; no se crea evidencia ficticia.
+- Si falta `OBS_NVIDIA_API_KEY`, responde `503` (también en `extract-all`, sin crear ejecución). Si el modelo no devuelve JSON válido, responde `502`. En ambos casos no se guardan registros de relleno; el estado/error queda asociado al documento para diagnóstico.
+- Si el modelo devuelve `{"records": []}`, la extracción termina con `created=0`, estado `sin_registros` y un mensaje explícito; no se crea evidencia ficticia y el documento no se reprocesa solo.
 
 ### API y auditoría
 
-- `POST /api/documents/{id}/extract-evidence` (analista/admin): extrae y guarda pendientes; audita `evidence.extract`.
+- `POST /api/documents/{id}/extract-evidence` (analista/admin): extrae y guarda pendientes; audita `evidence.extract`. Devuelve `409` si ya hay una extracción en curso.
+- `POST /api/evidence/extract-all` (analista/admin): encola todos los documentos pendientes en segundo plano; audita `evidence.extract_all` y cada `evidence.extract`. Si ya hay una extracción en curso responde `409`; sin NVIDIA `503`.
+- `GET /api/evidence/status` (autenticado): estado de la cola y conteos de documentos/registros, progreso hacia los umbrales del modelo y auto-run.
 - `GET /api/evidence` (autenticado): filtros `status`, `territory`, `document_id`, `limit`, `offset`; devuelve total y conteos por estado.
 - `PATCH /api/evidence/{id}` (analista/admin): `status`, campos editables y `review_notes`; audita `evidence.review`. Editar un registro aprobado o rechazado lo devuelve a `pendiente` si no se envía un estado explícito; la UI lo hace para exigir una nueva revisión.
+- `POST /api/evidence/approve-bulk` (analista/admin): `ids` o `all_visible` + filtros opcionales `territory`/`document_id`, `review_notes` y `confirm=true` obligatorio; solo aprueba `pendiente`, guarda revisor/fecha y audita `evidence.bulk_approve`.
 - `GET /api/evidence/export?status=aprobado` (autenticado): CSV UTF-8 con BOM, encabezados en español y solo el estado solicitado. Por defecto exporta aprobados.
 
 ### Integración con el modelo (opcional y con guardrails)
 
-`OBS_MODEL_EVIDENCE=0` por defecto. Si se activa:
+`render.yaml` y `.env.example` dejan `OBS_MODEL_EVIDENCE=1` para producción; el valor por defecto del código sigue siendo `0` si la variable no existe (los tests y entornos locales no la activan por accidente). Si se activa:
 
 1. Solo se consultan filas `status='aprobado'`.
 2. Se exigen al menos **20 registros aprobados** y cobertura en al menos **10 territorios** peruanos con registros utilizables (territorio resoluble, año, dirección y confianza > 0).
@@ -197,7 +204,7 @@ La tabla `evidence_records` se crea con `CREATE TABLE IF NOT EXISTS` al arrancar
 
    con `aumenta=+1`, `disminuye=−1`, `sin_efecto=0`. Los registros `mixto`/`no_especificado`, sin año, con territorio no resoluble o con confianza 0 no aportan al puntaje y se informan en el resumen.
 4. Se añade `evidence_available=1` cuando la celda territorio-año tiene al menos un registro direccional. Las celdas sin evidencia se codifican con `0,0`, el punto neutro declarado de la escala, y `evidence_available=0`; **no se infiere dirección ni se imputa un valor observado**. Si ningún registro aprobado cae en una celda del panel, el feature se omite y la corrida lo declara.
-5. El resumen de la corrida guarda `evidence_used`, `evidence_reason` y el bloque `evidence` con fórmula, umbrales, conteos, celdas y política de faltantes. Si no se alcanzan los umbrales, `evidence_used=false` y el motivo queda visible.
+5. El resumen de la corrida guarda `evidence_used`, `evidence_reason` y el bloque `evidence` con fórmula, umbrales, conteos, celdas y política de faltantes. Si no se alcanzan los umbrales, `evidence_used=false` y el motivo queda visible. `GET /api/model/status` expone además `training.evidence` con registros aprobados, territorios utilizables y cuántos faltan para 20/10; la UI de Evidencia y Modelo lo muestra.
 6. Los guardrails de promoción no cambian: evidencia no aprobada no participa, y un candidato con evidencia sigue sujeto a validación temporal y a las mismas reglas de persistencia/AUC ambiental.
 
 > **Límite explícito:** esto no convierte el modelo en una validación causal. La evidencia documental es escasa y observacional; 20 registros en 10 territorios es un mínimo de cobertura, no una garantía de representatividad. El dashboard estático, el índice y el simulador no se regeneran ni cambian por este feature.
@@ -247,7 +254,9 @@ Variables:
 | `OBS_MODEL_AUTOPROMOTE` | `1`/`0`. Activa la promoción automática con guardrails (1 por defecto). |
 | `OBS_MODEL_INTERVAL_HOURS` | Horas entre corridas (24 por defecto). |
 | `OBS_MODEL_FAST` | `1` reduce árboles para pruebas locales; en producción usar `0`. |
-| `OBS_MODEL_EVIDENCE` | `0` por defecto. Con `1`, añade `evidence_score` y `evidence_available` solo si hay ≥20 registros aprobados y ≥10 territorios; si no, la corrida sigue sin ese feature y lo declara. |
+| `OBS_EVIDENCE_AUTORUN` | `1`/`0` (1 por defecto). Activa el scheduler que detecta documentos sin procesar al arrancar/despertar y dispara la extracción en segundo plano; los documentos nuevos quedan marcados aunque esté en 0. |
+| `OBS_EVIDENCE_INTERVAL_MINUTES` | Minutos entre reintentos automáticos de errores transitorios (60 por defecto; mínimo 1). |
+| `OBS_MODEL_EVIDENCE` | `0` por defecto en el código; `1` en `render.yaml` y `.env.example`. Con `1`, añade `evidence_score` y `evidence_available` solo si hay ≥20 registros aprobados y ≥10 territorios; si no, la corrida sigue sin ese feature y lo declara (`evidence_used=false`). |
 | `OBS_MODEL_SUMMARY` | Ruta opcional al resumen base del modelo activo. |
 
 > El reentrenamiento automático **no entrena con papers crudos**. Un PDF no es una fila del panel. Con `OBS_MODEL_EVIDENCE=1`, el pipeline construye un feature agregado exclusivamente desde evidencia aprobada por revisión humana; sin aprobación o sin cobertura suficiente, no se usa. Esto no sustituye una validación causal ni una revisión sistemática.
@@ -327,7 +336,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos y que el bot no salga a la red cuando está desactivado. `tests/test_evidence.py` usa una respuesta NVIDIA falsa (sin red) y cubre extracción TXT/DOCX/PDF con texto, parsing y normalización, PDF ilegible, formato no soportado, falta de clave, aprobación, rechazo, edición que exige nueva revisión, permisos, exportación CSV y el feature omitido por umbrales. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción, `evidence_used=false` por defecto y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **38 pruebas**.
+Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bot.py` bloquea PubMed, Google News y NVIDIA: valida el flujo, la deduplicación, los permisos, que el bot no salga a la red cuando está desactivado y que los hallazgos guardados queden en cola de evidencia. `tests/test_evidence.py` usa una respuesta NVIDIA falsa (sin red) y cubre extracción TXT/DOCX/PDF con texto, parsing y normalización, PDF ilegible, formato no soportado, JSON inválido (502), falta de clave (503), aprobación individual y en bloque con confirmación explícita, rechazo, edición que exige nueva revisión, permisos, exportación CSV, extracción en lote en segundo plano con deduplicación y `409`, auto-run al arrancar, disparo por subida, tope de reintentos/errores permanentes, rechazados no reprocesados, estado por documento, progreso hacia umbrales, feature de evidencia y migración aditiva v4. `tests/test_api.py::test_model_training_creates_candidate` ejecuta el pipeline en modo rápido y verifica que la corrida quede en estado `ok`, con AUC de persistencia 0,915, AUC ambiental entre 0,50 y 0,70, R² ambiental negativo, los campos de promoción, `evidence_used=false` por defecto y registro en auditoría. `tests/test_promotion.py` cubre la promoción con mejora ambiental sin degradar persistencia, la no promoción por degradación, la falta de mejora ambiental, la falta de validación temporal, la opción desactivada, la migración del esquema y la promoción al reiniciar un candidato heredado. En total son **47 pruebas**.
 
 ## Despliegue en Render
 
@@ -338,7 +347,7 @@ Los tests usan un directorio temporal, así que no tocan `data/`. `tests/test_bo
 3. Define `OBS_ADMIN_PASSWORD` y, si usarás el radar, `OBS_NVIDIA_API_KEY` en el panel de Render (el Blueprint las pedirá porque usan `sync: false`). No uses la contraseña de demostración local ni subas la clave al repositorio.
 4. La URL quedará como `https://observatorio-salud-api.onrender.com`.
 
-En el plan gratuito el servicio se duerme por inactividad y **el disco es efímero**: al reiniciar se pierden datasets, documentos, usuarios, hallazgos del radar y artefactos de las corridas de reentrenamiento. Además, **mientras el servicio duerme el bot no corre** y la corrida programada tampoco; no hay ejecución 24/7. Es útil para mostrar el flujo, no para guardar información real ni para vigilancia continua.
+En el plan gratuito el servicio se duerme por inactividad y **el disco es efímero**: al reiniciar se pierden datasets, documentos, usuarios, hallazgos del radar, evidencia pendiente/aprobada y artefactos de las corridas de reentrenamiento. Además, **mientras el servicio duerme el bot no corre, la corrida programada tampoco y el auto-run de evidencia no avanza**; al despertar, el scheduler revisa los documentos pendientes que existan en ese momento. No hay ejecución 24/7. Es útil para mostrar el flujo, no para guardar información real ni para vigilancia continua; para que el modelo use evidencia de forma estable hace falta un plan con disco persistente y reunir al menos 20 registros aprobados en 10 territorios.
 
 ### Opción con persistencia (recomendada para datos reales)
 

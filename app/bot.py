@@ -827,6 +827,11 @@ def _save_finding_document(settings: Settings, finding: dict[str, Any]) -> bool:
                     stamp,
                 ),
             )
+            # El hallazgo guardado queda marcado para extracción automática de
+            # evidencia; el scheduler lo recoge aunque el bot no espere por ella.
+            from .evidence import queue_document_conn
+
+            queue_document_conn(conn, document_id)
             conn.execute(
                 "UPDATE bot_findings SET status = 'guardado', updated_at = ? WHERE id = ?",
                 (stamp, finding_id),

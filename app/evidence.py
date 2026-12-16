@@ -23,7 +23,10 @@ import json
 import logging
 import math
 import re
+import uuid
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -45,6 +48,17 @@ MAX_TEXT_CHARS = 40_000
 MAX_PROMPT_CHARS = 28_000
 MAX_RECORDS = 8
 EVIDENCE_ATTEMPTS = 2
+# Reintentos automáticos de documentos con error transitorio (502/red). Los
+# errores permanentes (PDF sin texto, formato no soportado) no se reintentan
+# automáticamente. Los rechazados por una persona nunca se reprocesan solos.
+AUTO_MAX_ATTEMPTS = 3
+AUTORUN_INITIAL_DELAY = 20
+AUTORUN_CHECK_SECONDS = 30
+DOCUMENT_STATE_STATUSES = ("pendiente", "procesando", "procesado", "sin_registros", "error")
+
+
+class EvidenceBusyError(RuntimeError):
+    """Ya hay una extracción en lote en curso."""
 
 EVIDENCE_FIELDS = (
     "territory",
@@ -929,3 +943,707 @@ def export_csv(settings: Settings, status: str = "aprobado") -> bytes:
             ]
         )
     return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+# ------------------------------------------------- per-document state / runs
+def _queue_document_row(conn: Any, document_id: str, stamp: str) -> None:
+    """Marca un documento para extracción automática (idempotente)."""
+    conn.execute(
+        """INSERT INTO evidence_document_state
+           (document_id, status, needs_extraction, attempts, records_created,
+            last_error, last_model, updated_at)
+           VALUES (?, 'pendiente', 1, 0, 0, '', '', ?)
+           ON CONFLICT(document_id) DO UPDATE SET
+             needs_extraction = 1,
+             status = CASE
+               WHEN evidence_document_state.status = 'procesando' THEN 'procesando'
+               ELSE 'pendiente'
+             END,
+             updated_at = excluded.updated_at""",
+        (document_id, stamp),
+    )
+
+
+def queue_document(settings: Settings, document_id: str) -> None:
+    """Marca un documento para extracción automática sin bloquear la petición."""
+    with db(settings) as conn:
+        _queue_document_row(conn, document_id, now_iso())
+
+
+def queue_document_conn(conn: Any, document_id: str) -> None:
+    """Variante para usar dentro de una transacción ya abierta."""
+    _queue_document_row(conn, document_id, now_iso())
+
+
+def pending_documents(
+    settings: Settings,
+    *,
+    include_errors: bool = True,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Documentos que necesitan extracción.
+
+    Incluye documentos sin estado y sin registros (migración de datos previos),
+    los marcados con ``needs_extraction=1`` y, según el modo, errores
+    reintentables. Un documento con registros (aprobados, pendientes o
+    rechazados) no vuelve a procesarse solo.
+    """
+    sql = """SELECT d.*, s.status AS evidence_state_status, s.attempts AS evidence_attempts
+             FROM documents d
+             LEFT JOIN evidence_document_state s ON s.document_id = d.id
+             WHERE (
+               s.document_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM evidence_records e WHERE e.document_id = d.id
+               )
+             ) OR (
+               s.needs_extraction = 1
+               AND (
+                 s.status = 'pendiente'
+                 OR (
+                   s.status = 'error'
+                   AND ? = 1
+                   AND s.attempts < ?
+                 )
+               )
+             )
+             ORDER BY d.created_at ASC, d.id ASC"""
+    params: list[Any] = [1 if include_errors else 0, AUTO_MAX_ATTEMPTS]
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    with db(settings) as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_document(settings: Settings, document_id: str) -> bool:
+    """Toma un documento para extracción. Evita carreras entre procesos."""
+    stamp = now_iso()
+    with db(settings) as conn:
+        exists = conn.execute(
+            "SELECT id FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()
+        if exists is None:
+            return False
+        conn.execute(
+            """INSERT OR IGNORE INTO evidence_document_state
+               (document_id, status, needs_extraction, attempts, records_created,
+                last_error, last_model, updated_at)
+               VALUES (?, 'pendiente', 1, 0, 0, '', '', ?)""",
+            (document_id, stamp),
+        )
+        cursor = conn.execute(
+            """UPDATE evidence_document_state
+               SET status = 'procesando', attempts = attempts + 1,
+                   last_attempt_at = ?, updated_at = ?
+               WHERE document_id = ? AND status != 'procesando'""",
+            (stamp, stamp, document_id),
+        )
+        return cursor.rowcount == 1
+
+
+def finish_document_success(
+    settings: Settings,
+    document_id: str,
+    *,
+    created: int,
+    model: str,
+) -> None:
+    stamp = now_iso()
+    with db(settings) as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) AS n FROM evidence_records WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()["n"]
+        status_value = "procesado" if (created > 0 or total > 0) else "sin_registros"
+        conn.execute(
+            """UPDATE evidence_document_state
+               SET status = ?, needs_extraction = 0, records_created = ?,
+                   last_error = '', last_model = ?, last_success_at = ?,
+                   updated_at = ?
+               WHERE document_id = ?""",
+            (status_value, int(created), model[:120], stamp, stamp, document_id),
+        )
+
+
+def finish_document_error(
+    settings: Settings,
+    document_id: str,
+    message: str,
+    *,
+    permanent: bool = False,
+) -> None:
+    stamp = now_iso()
+    with db(settings) as conn:
+        _queue_document_row(conn, document_id, stamp)
+        conn.execute(
+            """UPDATE evidence_document_state
+               SET status = 'error', needs_extraction = ?, last_error = ?,
+                   updated_at = ?
+               WHERE document_id = ?""",
+            (0 if permanent else 1, str(message or "")[:1000], stamp, document_id),
+        )
+
+
+def recover_stale_evidence(settings: Settings) -> int:
+    """Devuelve a pendiente documentos que quedaron en 'procesando' tras un reinicio."""
+    with db(settings) as conn:
+        return conn.execute(
+            """UPDATE evidence_document_state
+               SET status = 'pendiente', updated_at = ?
+               WHERE status = 'procesando'""",
+            (now_iso(),),
+        ).rowcount
+
+
+def evidence_run_row(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    return {
+        "id": data["id"],
+        "trigger": data.get("trigger", "manual"),
+        "status": data.get("status", "running"),
+        "started_at": data.get("started_at"),
+        "finished_at": data.get("finished_at"),
+        "documents_total": data.get("documents_total", 0),
+        "processed": data.get("processed", 0),
+        "records_created": data.get("records_created", 0),
+        "errors_count": data.get("errors_count", 0),
+        "skipped": data.get("skipped", 0),
+        "message": data.get("message", ""),
+        "created_by": data.get("created_by"),
+        "user_name": data.get("user_name", ""),
+    }
+
+
+def create_evidence_run(
+    settings: Settings,
+    *,
+    trigger: str,
+    documents_total: int,
+    created_by: int | None = None,
+) -> str:
+    run_id = "evr_" + uuid.uuid4().hex[:16]
+    with db(settings) as conn:
+        conn.execute(
+            """INSERT INTO evidence_runs
+               (id, trigger, status, started_at, documents_total, created_by)
+               VALUES (?, ?, 'running', ?, ?, ?)""",
+            (run_id, trigger, now_iso(), int(documents_total), created_by),
+        )
+    return run_id
+
+
+def update_evidence_run_progress(
+    settings: Settings,
+    run_id: str,
+    *,
+    processed: int,
+    records_created: int,
+    errors_count: int,
+    skipped: int,
+) -> None:
+    with db(settings) as conn:
+        conn.execute(
+            """UPDATE evidence_runs
+               SET processed = ?, records_created = ?, errors_count = ?, skipped = ?
+               WHERE id = ?""",
+            (int(processed), int(records_created), int(errors_count), int(skipped), run_id),
+        )
+
+
+def finish_evidence_run(
+    settings: Settings,
+    run_id: str,
+    status: str,
+    *,
+    processed: int,
+    records_created: int,
+    errors_count: int,
+    skipped: int,
+    message: str,
+) -> None:
+    with db(settings) as conn:
+        conn.execute(
+            """UPDATE evidence_runs
+               SET status = ?, finished_at = ?, processed = ?, records_created = ?,
+                   errors_count = ?, skipped = ?, message = ?
+               WHERE id = ?""",
+            (
+                status,
+                now_iso(),
+                int(processed),
+                int(records_created),
+                int(errors_count),
+                int(skipped),
+                str(message or "")[:1000],
+                run_id,
+            ),
+        )
+
+
+def latest_evidence_run(settings: Settings) -> dict[str, Any] | None:
+    with db(settings) as conn:
+        row = conn.execute(
+            """SELECT r.*, u.name AS user_name
+               FROM evidence_runs r
+               LEFT JOIN users u ON u.id = r.created_by
+               ORDER BY r.started_at DESC, r.id DESC LIMIT 1"""
+        ).fetchone()
+    return evidence_run_row(row) if row else None
+
+
+def mark_stale_evidence_runs(settings: Settings) -> None:
+    stamp = now_iso()
+    with db(settings) as conn:
+        conn.execute(
+            """UPDATE evidence_runs
+               SET status = 'error', finished_at = COALESCE(finished_at, ?),
+                   message = CASE
+                     WHEN message = '' THEN 'Ejecución interrumpida por reinicio del servicio.'
+                     ELSE message
+                   END
+               WHERE status = 'running'""",
+            (stamp,),
+        )
+
+
+def document_state_counts(settings: Settings) -> dict[str, int]:
+    """Conteo por estado efectivo de los documentos de la biblioteca."""
+    with db(settings) as conn:
+        rows = conn.execute(
+            """SELECT d.id, s.status AS state_status, s.needs_extraction,
+                      s.attempts,
+                      (SELECT COUNT(*) FROM evidence_records e
+                       WHERE e.document_id = d.id) AS record_count
+               FROM documents d
+               LEFT JOIN evidence_document_state s ON s.document_id = d.id"""
+        ).fetchall()
+    result = {
+        "total": len(rows),
+        "pending": 0,
+        "retryable_errors": 0,
+        "processing": 0,
+        "processed": 0,
+        "empty": 0,
+        "error": 0,
+        "queued_for_extraction": 0,
+    }
+    for row in rows:
+        status = row["state_status"]
+        if status is None:
+            if int(row["record_count"] or 0) > 0:
+                result["processed"] += 1
+            else:
+                result["pending"] += 1
+                result["queued_for_extraction"] += 1
+            continue
+        if status == "pendiente":
+            result["pending"] += 1
+            if int(row["needs_extraction"] or 0) == 1:
+                result["queued_for_extraction"] += 1
+        elif status == "procesando":
+            result["processing"] += 1
+        elif status == "procesado":
+            result["processed"] += 1
+        elif status == "sin_registros":
+            result["empty"] += 1
+        elif status == "error":
+            result["error"] += 1
+            if (
+                int(row["needs_extraction"] or 0) == 1
+                and int(row["attempts"] or 0) < AUTO_MAX_ATTEMPTS
+            ):
+                result["queued_for_extraction"] += 1
+                result["retryable_errors"] += 1
+    return result
+
+
+def approve_pending_bulk(
+    settings: Settings,
+    *,
+    reviewer_id: int,
+    ids: list[int] | None = None,
+    all_visible: bool = False,
+    territory: str = "",
+    document_id: str = "",
+    review_notes: str = "",
+) -> dict[str, Any]:
+    """Aprueba en bloque solo registros en estado pendiente.
+
+    La confirmación explícita la exige el endpoint; esta función nunca cambia
+    aprobados ni rechazados y deja registrado quién revisó y cuándo.
+    """
+    if not ids and not all_visible:
+        raise ValueError("Indica ids o all_visible para aprobar en bloque.")
+    stamp = now_iso()
+    note = str(review_notes or "").strip()[:2000]
+    approved_ids: list[int] = []
+    skipped = 0
+    with db(settings) as conn:
+        if all_visible:
+            clauses = ["status = 'pendiente'"]
+            params: list[Any] = []
+            if territory:
+                clauses.append("territory = ?")
+                params.append(territory)
+            if document_id:
+                clauses.append("document_id = ?")
+                params.append(document_id)
+            rows = conn.execute(
+                f"SELECT id FROM evidence_records WHERE {' AND '.join(clauses)} ORDER BY id",
+                params,
+            ).fetchall()
+            approved_ids = [int(row["id"]) for row in rows]
+        else:
+            requested = []
+            seen: set[int] = set()
+            for value in ids or []:
+                try:
+                    number = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if number not in seen:
+                    seen.add(number)
+                    requested.append(number)
+            if not requested:
+                raise ValueError("No hay identificadores válidos para aprobar.")
+            placeholders = ",".join("?" for _ in requested)
+            rows = conn.execute(
+                f"""SELECT id, status FROM evidence_records
+                    WHERE id IN ({placeholders})""",
+                requested,
+            ).fetchall()
+            pending_ids = {int(row["id"]) for row in rows if row["status"] == "pendiente"}
+            approved_ids = [value for value in requested if value in pending_ids]
+            skipped = len(requested) - len(approved_ids)
+
+        for start in range(0, len(approved_ids), 500):
+            chunk = approved_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            if note:
+                conn.execute(
+                    f"""UPDATE evidence_records
+                        SET status = 'aprobado', reviewed_by = ?, reviewed_at = ?,
+                            review_notes = ?
+                        WHERE status = 'pendiente' AND id IN ({placeholders})""",
+                    [reviewer_id, stamp, note, *chunk],
+                )
+            else:
+                conn.execute(
+                    f"""UPDATE evidence_records
+                        SET status = 'aprobado', reviewed_by = ?, reviewed_at = ?
+                        WHERE status = 'pendiente' AND id IN ({placeholders})""",
+                    [reviewer_id, stamp, *chunk],
+                )
+    return {
+        "approved": len(approved_ids),
+        "approved_ids": approved_ids,
+        "skipped": skipped,
+        "message": (
+            f"{len(approved_ids)} registro(s) aprobado(s) en bloque."
+            if approved_ids
+            else "No había registros pendientes que aprobar."
+        ),
+    }
+
+
+# ----------------------------------------------------------------- manager
+class EvidenceManager:
+    """Cola de extracción en segundo plano con estado persistido en SQLite."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._task: asyncio.Task[Any] | None = None
+        self._auto_task: asyncio.Task[Any] | None = None
+        self._running = False
+        self._run_id: str | None = None
+        self._active_doc: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run_id
+
+    @property
+    def active_document(self) -> str | None:
+        return self._active_doc
+
+    def is_processing(self, document_id: str | None) -> bool:
+        return bool(document_id and self._active_doc == document_id)
+
+    def _audit_run(
+        self,
+        user_id: int | None,
+        ip: str,
+        action: str,
+        entity_id: str,
+        detail: str,
+    ) -> None:
+        try:
+            with db(self.settings) as conn:
+                conn.execute(
+                    """INSERT INTO audit_log
+                       (user_id, action, entity, entity_id, detail, ip, created_at)
+                       VALUES (?, ?, 'evidencia', ?, ?, ?, ?)""",
+                    (
+                        user_id,
+                        action,
+                        entity_id,
+                        detail[:1000],
+                        ip[:80],
+                        now_iso(),
+                    ),
+                )
+        except Exception:  # noqa: BLE001 - la auditoría no debe tumbar la cola
+            log.warning("No se pudo auditar %s para %s", action, entity_id)
+
+    def start(
+        self,
+        trigger: str = "manual",
+        user_id: int | None = None,
+        ip: str = "",
+        document_ids: list[str] | None = None,
+    ) -> str | None:
+        if self._running:
+            raise EvidenceBusyError("Ya hay una extracción de evidencia en curso.")
+        # Solo errores transitorios dentro del tope de intentos; los errores
+        # permanentes y los documentos con todos sus registros rechazados no
+        # vuelven a la cola automática ni al botón de lote.
+        docs = pending_documents(self.settings, include_errors=True)
+        if document_ids is not None:
+            wanted = set(document_ids)
+            docs = [doc for doc in docs if doc["id"] in wanted]
+        if not docs:
+            return None
+        run_id = create_evidence_run(
+            self.settings,
+            trigger=trigger,
+            documents_total=len(docs),
+            created_by=user_id,
+        )
+        self._audit_run(
+            user_id,
+            ip,
+            "evidence.extract_all",
+            run_id,
+            f"{trigger}: {len(docs)} documento(s) en cola de extracción",
+        )
+        self._running = True
+        self._run_id = run_id
+        self._active_doc = None
+        self._task = asyncio.create_task(
+            self._execute(run_id, docs, trigger, user_id, ip)
+        )
+        return run_id
+
+    async def _execute(
+        self,
+        run_id: str,
+        docs: list[dict[str, Any]],
+        trigger: str,
+        user_id: int | None,
+        ip: str,
+    ) -> None:
+        processed = 0
+        records_created = 0
+        errors = 0
+        skipped = 0
+        final_status = "ok"
+        final_message = ""
+        try:
+            for doc in docs:
+                document_id = str(doc["id"])
+                self._active_doc = document_id
+                if not claim_document(self.settings, document_id):
+                    skipped += 1
+                    update_evidence_run_progress(
+                        self.settings,
+                        run_id,
+                        processed=processed,
+                        records_created=records_created,
+                        errors_count=errors,
+                        skipped=skipped,
+                    )
+                    continue
+                try:
+                    result = await extract_document_evidence(self.settings, doc)
+                    created, replaced = save_extraction(
+                        self.settings, document_id, result
+                    )
+                    finish_document_success(
+                        self.settings, document_id, created=created, model=result.model
+                    )
+                    processed += 1
+                    records_created += created
+                    self._audit_run(
+                        user_id,
+                        ip,
+                        "evidence.extract",
+                        document_id,
+                        f"{created} pendiente(s), {replaced} pendiente(s) reemplazado(s) · "
+                        f"modelo {result.model or '—'} · {doc.get('filename', '')} · "
+                        f"trigger={trigger}",
+                    )
+                except asyncio.CancelledError:
+                    finish_document_error(
+                        self.settings,
+                        document_id,
+                        "Extracción cancelada por apagado del servicio.",
+                        permanent=False,
+                    )
+                    raise
+                except EvidenceError as exc:
+                    permanent = isinstance(
+                        exc, (EvidenceUnreadableError, EvidenceUnsupportedError)
+                    )
+                    finish_document_error(
+                        self.settings, document_id, str(exc), permanent=permanent
+                    )
+                    errors += 1
+                    self._audit_run(
+                        user_id,
+                        ip,
+                        "evidence.extract",
+                        document_id,
+                        f"error: {str(exc)[:300]} · {doc.get('filename', '')} · "
+                        f"trigger={trigger}",
+                    )
+                    if isinstance(exc, EvidenceUnavailableError):
+                        final_status = "error"
+                        final_message = str(exc)
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("Error inesperado extrayendo evidencia de %s", document_id)
+                    finish_document_error(
+                        self.settings,
+                        document_id,
+                        f"Error inesperado: {type(exc).__name__}.",
+                        permanent=False,
+                    )
+                    errors += 1
+                    self._audit_run(
+                        user_id,
+                        ip,
+                        "evidence.extract",
+                        document_id,
+                        f"error inesperado: {type(exc).__name__} · "
+                        f"{doc.get('filename', '')} · trigger={trigger}",
+                    )
+                finally:
+                    self._active_doc = None
+                    update_evidence_run_progress(
+                        self.settings,
+                        run_id,
+                        processed=processed,
+                        records_created=records_created,
+                        errors_count=errors,
+                        skipped=skipped,
+                    )
+        except asyncio.CancelledError:
+            final_status = "error"
+            final_message = "Ejecución cancelada por apagado del servicio."
+            raise
+        except Exception as exc:  # noqa: BLE001
+            final_status = "error"
+            final_message = f"Error inesperado en la cola: {type(exc).__name__}."
+            log.exception("La extracción por lotes terminó con error")
+        finally:
+            remaining = len(docs) - processed - errors - skipped
+            if remaining > 0:
+                skipped += remaining
+            if not final_message:
+                final_message = (
+                    f"{processed} documento(s) procesado(s), "
+                    f"{records_created} registro(s) pendiente(s), "
+                    f"{errors} error(es), {skipped} omitido(s)."
+                )
+            try:
+                finish_evidence_run(
+                    self.settings,
+                    run_id,
+                    final_status,
+                    processed=processed,
+                    records_created=records_created,
+                    errors_count=errors,
+                    skipped=skipped,
+                    message=final_message,
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("No se pudo cerrar la ejecución de evidencia %s", run_id)
+            self._running = False
+            self._run_id = None
+            self._active_doc = None
+
+    def next_run_at(self) -> str | None:
+        if not self.settings.evidence_autorun:
+            return None
+        now = datetime.now(timezone.utc)
+        last = latest_evidence_run(self.settings)
+        candidate = now + timedelta(seconds=AUTORUN_INITIAL_DELAY)
+        if last and last.get("started_at"):
+            try:
+                base = datetime.fromisoformat(
+                    str(last["started_at"]).replace("Z", "+00:00")
+                )
+                candidate = base + timedelta(minutes=self.settings.evidence_interval_minutes)
+            except ValueError:
+                candidate = now
+        if candidate <= now:
+            candidate = now + timedelta(seconds=AUTORUN_CHECK_SECONDS)
+        return candidate.replace(microsecond=0).isoformat()
+
+    def _due(self) -> bool:
+        if not self.settings.nvidia_api_key:
+            return False
+        docs = pending_documents(self.settings, include_errors=True)
+        if not docs:
+            return False
+        # Documentos nuevos (nunca intentados) se procesan sin esperar el
+        # intervalo; los errores reintentables respetan el intervalo.
+        if any(str(doc.get("evidence_state_status") or "pendiente") == "pendiente" for doc in docs):
+            return True
+        last = latest_evidence_run(self.settings)
+        if not last or not last.get("started_at"):
+            return True
+        try:
+            started = datetime.fromisoformat(
+                str(last["started_at"]).replace("Z", "+00:00")
+            )
+        except ValueError:
+            return True
+        return datetime.now(timezone.utc) - started >= timedelta(
+            minutes=self.settings.evidence_interval_minutes
+        )
+
+    def start_autorun(self) -> None:
+        if not self.settings.evidence_autorun:
+            return
+        if self._auto_task is not None and not self._auto_task.done():
+            return
+        self._auto_task = asyncio.create_task(self._autorun_loop())
+
+    async def _autorun_loop(self) -> None:
+        try:
+            await asyncio.sleep(AUTORUN_INITIAL_DELAY)
+            while True:
+                if not self._running and self._due():
+                    try:
+                        self.start(trigger="auto")
+                    except (EvidenceBusyError, EvidenceUnavailableError):
+                        pass
+                await asyncio.sleep(AUTORUN_CHECK_SECONDS)
+        except asyncio.CancelledError:
+            raise
+
+    async def shutdown(self) -> None:
+        tasks = [task for task in (self._auto_task, self._task) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task

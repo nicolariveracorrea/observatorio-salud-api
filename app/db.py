@@ -130,6 +130,37 @@ CREATE INDEX IF NOT EXISTS idx_evidence_document ON evidence_records(document_id
 CREATE INDEX IF NOT EXISTS idx_evidence_status ON evidence_records(status);
 CREATE INDEX IF NOT EXISTS idx_evidence_territory ON evidence_records(territory, year);
 
+CREATE TABLE IF NOT EXISTS evidence_document_state (
+    document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pendiente'
+        CHECK (status IN ('pendiente', 'procesando', 'procesado', 'sin_registros', 'error')),
+    needs_extraction INTEGER NOT NULL DEFAULT 1,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    records_created INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_model TEXT NOT NULL DEFAULT '',
+    last_attempt_at TEXT,
+    last_success_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_state_status ON evidence_document_state(status, needs_extraction);
+
+CREATE TABLE IF NOT EXISTS evidence_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'error')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    documents_total INTEGER NOT NULL DEFAULT 0,
+    processed INTEGER NOT NULL DEFAULT 0,
+    records_created INTEGER NOT NULL DEFAULT 0,
+    errors_count INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    message TEXT NOT NULL DEFAULT '',
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_runs_started ON evidence_runs(started_at DESC);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -252,7 +283,10 @@ def init_db(settings: Settings) -> None:
         for name, ddl in MODEL_RUN_MIGRATIONS.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE model_runs ADD COLUMN {name} {ddl}")
-        conn.execute("PRAGMA user_version = 3")
+        # Migración aditiva v4: estado por documento y ejecuciones del batch
+        # de extracción. Las tablas nuevas usan CREATE IF NOT EXISTS y no
+        # borran datos previos.
+        conn.execute("PRAGMA user_version = 4")
 
 
 def seed_admin(settings: Settings) -> None:

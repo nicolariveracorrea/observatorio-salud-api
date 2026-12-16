@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import sqlite3
@@ -15,14 +16,22 @@ from app import evidence as evidence_module
 from app.config import Settings
 from app.db import db, init_db, now_iso, seed_admin
 from app.evidence import (
+    EvidenceManager,
+    claim_document,
+    finish_document_error,
+    finish_document_success,
     normalize_record,
     parse_evidence_payload,
+    pending_documents,
+    queue_document,
 )
 from app.main import create_app
+from app.storage import save_bytes
 from app.training import (
     EVIDENCE_MIN_RECORDS,
     EVIDENCE_MIN_TERRITORIES,
     build_evidence_feature,
+    evidence_progress,
     evidence_summary,
 )
 
@@ -42,6 +51,7 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         "bot_autorun": False,
         "model_autotrain": False,
         "model_evidence": False,
+        "evidence_autorun": False,
         "nvidia_api_key": FAKE_KEY,
         "nvidia_model": "test/modelo",
         "nvidia_fallback_model": "test/respaldo",
@@ -766,7 +776,7 @@ def test_init_db_migrates_existing_database_additively(tmp_path: Path):
     with db(settings) as conn:
         assert conn.execute("SELECT text FROM legacy_note").fetchone()["text"] == "conservar"
         assert conn.execute("SELECT COUNT(*) AS n FROM evidence_records").fetchone()["n"] == 0
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
 
 
 def test_init_db_creates_evidence_table(tmp_path: Path):
@@ -790,4 +800,546 @@ def test_init_db_creates_evidence_table(tmp_path: Path):
         "reviewed_at",
         "review_notes",
     } <= columns
-    assert version == 3
+    assert version == 4
+    with db(settings) as conn:
+        state_tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert {"evidence_document_state", "evidence_runs"} <= state_tables
+
+
+# ------------------------------------------------- batch / auto / bulk tests
+def wait_evidence_idle(client: TestClient, headers: dict[str, str], timeout: float = 8.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        response = client.get("/api/evidence/status", headers=headers)
+        assert response.status_code == 200, response.text
+        last = response.json()
+        run = last.get("run")
+        if not last["running"] and (not run or run["status"] != "running"):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"La extracción no terminó a tiempo: {last}")
+
+
+def test_extract_all_batch_background_dedup_conflict_and_audit(
+    client: TestClient, settings: Settings, fake_nvidia, monkeypatch
+):
+    admin = admin_headers(client)
+    create_user(client, admin, "lector@test.local", "lector")
+    create_user(client, admin, "analista@test.local", "analista")
+    lector = login(client, "lector@test.local", "clave12345")
+    analista = login(client, "analista@test.local", "clave12345")
+    text = ("Estudio ecológico en Loreto sobre PM2.5 y mortalidad. " * 6).encode()
+    first = upload_document(client, admin, content=text, title="Paper uno")
+    second = upload_document(client, admin, content=text, title="Paper dos")
+    assert first.status_code == 201 and second.status_code == 201
+    assert first.json()["evidence_status"] == "pendiente"
+    assert first.json()["evidence_records"] == 0
+
+    assert client.post("/api/evidence/extract-all", headers=lector).status_code == 403
+
+    fake_nvidia.extend([fake_payload(sample_records()), fake_payload(sample_records())])
+    started = client.post("/api/evidence/extract-all", headers=admin)
+    assert started.status_code == 202, started.text
+    run_id = started.json()["run_id"]
+    assert started.json()["status"] == "running"
+
+    status = wait_evidence_idle(client, admin)
+    run = status["run"]
+    assert run["id"] == run_id
+    assert run["status"] == "ok"
+    assert run["documents_total"] == 2
+    assert run["processed"] == 2
+    assert run["records_created"] == 4
+    assert run["errors_count"] == 0
+    assert status["records"] == {"pendiente": 4, "aprobado": 0, "rechazado": 0}
+    assert status["documents"]["total"] == 2
+    assert status["documents"]["pending"] == 0
+    assert status["documents"]["processed"] == 2
+    assert status["documents"]["queued_for_extraction"] == 0
+    assert status["autorun"] is False
+
+    # Nada se aprueba automáticamente.
+    listed = client.get("/api/evidence", headers=admin).json()
+    assert listed["total"] == 4
+    assert all(item["status"] == "pendiente" for item in listed["items"])
+
+    # Una segunda pasada no duplica ni reprocesa documentos ya procesados.
+    again = client.post("/api/evidence/extract-all", headers=analista)
+    assert again.status_code == 200, again.text
+    assert again.json()["status"] == "sin_pendientes"
+    assert client.get("/api/evidence", headers=admin).json()["total"] == 4
+
+    docs = client.get("/api/documents", headers=admin).json()["items"]
+    assert all(doc["evidence_status"] == "procesado" for doc in docs)
+    assert all(doc["evidence_records"] == 2 for doc in docs)
+
+    actions = {item["action"] for item in client.get("/api/audit", headers=admin).json()["items"]}
+    assert "evidence.extract_all" in actions
+    assert "evidence.extract" in actions
+
+    # Mientras hay un lote en curso, el endpoint individual responde 409.
+    third = upload_document(client, admin, content=text, title="Paper tres")
+    assert third.status_code == 201
+
+    async def slow_fake(settings_obj, prompt, model):
+        assert "<documento>" in prompt
+        await asyncio.sleep(0.4)
+        return fake_payload([sample_records()[0]]), model
+
+    monkeypatch.setattr(evidence_module, "_nvidia_evidence", slow_fake)
+    running = client.post("/api/evidence/extract-all", headers=admin)
+    assert running.status_code == 202, running.text
+    assert client.post("/api/evidence/extract-all", headers=admin).status_code == 409
+    blocked = client.post(
+        f"/api/documents/{third.json()['id']}/extract-evidence", headers=admin
+    )
+    assert blocked.status_code == 409
+    wait_evidence_idle(client, admin)
+    assert client.get("/api/evidence", headers=admin).json()["total"] == 5
+
+
+def test_extract_all_requires_nvidia_key_and_audits_503(
+    client: TestClient, settings: Settings
+):
+    admin = admin_headers(client)
+    uploaded = upload_document(
+        client,
+        admin,
+        content=("Texto suficiente para extraer evidencia en salud. " * 6).encode(),
+    )
+    assert uploaded.status_code == 201
+    settings.nvidia_api_key = None
+    response = client.post("/api/evidence/extract-all", headers=admin)
+    assert response.status_code == 503
+    assert "OBS_NVIDIA_API_KEY" in response.json()["detail"]
+    status = client.get("/api/evidence/status", headers=admin).json()
+    assert status["nvidia_configured"] is False
+    assert status["documents"]["pending"] == 1
+    assert status["documents"]["queued_for_extraction"] == 1
+    audit = client.get("/api/audit", headers=admin).json()["items"]
+    assert any(
+        item["action"] == "evidence.extract_all" and "OBS_NVIDIA_API_KEY" in item["detail"]
+        for item in audit
+    )
+
+
+def test_upload_autorun_triggers_background_extraction(
+    tmp_path: Path, fake_nvidia
+):
+    settings = make_settings(tmp_path, evidence_autorun=True)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        fake_nvidia.append(fake_payload(sample_records()))
+        uploaded = upload_document(
+            client,
+            headers,
+            content=("Estudio en Loreto y Lima sobre ambiente y salud. " * 6).encode(),
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        assert uploaded.json()["evidence_status"] == "pendiente"
+        status = wait_evidence_idle(client, headers)
+        assert status["run"]["trigger"] == "upload"
+        assert status["run"]["status"] == "ok"
+        assert status["run"]["processed"] == 1
+        assert status["run"]["records_created"] == 2
+        listed = client.get("/api/evidence", headers=headers).json()
+        assert listed["total"] == 2
+        assert all(item["status"] == "pendiente" for item in listed["items"])
+        docs = client.get("/api/documents", headers=headers).json()["items"]
+        assert docs[0]["evidence_status"] == "procesado"
+
+
+def test_extract_all_handles_invalid_json_422_and_does_not_loop_rejected(
+    client: TestClient, settings: Settings, fake_nvidia
+):
+    admin = admin_headers(client)
+    text = ("Estudio ecológico en Loreto sobre PM2.5 y mortalidad. " * 6).encode()
+    good = upload_document(client, admin, content=text, title="Paper válido")
+    bad = upload_document(
+        client,
+        admin,
+        filename="imagen.png",
+        content=b"\x89PNG\r\n\x1a\n" + b"0" * 100,
+        content_type="image/png",
+        title="Imagen sin texto",
+    )
+    assert good.status_code == 201 and bad.status_code == 201
+
+    # 502 por JSON inválido en el endpoint individual: no guarda registros.
+    broken = upload_document(client, admin, content=text, title="Paper JSON roto")
+    assert broken.status_code == 201
+    fake_nvidia.extend(["sin json"] * 4)
+    invalid = client.post(
+        f"/api/documents/{broken.json()['id']}/extract-evidence", headers=admin
+    )
+    assert invalid.status_code == 502
+    assert "JSON válido" in invalid.json()["detail"]
+    docs = {
+        doc["id"]: doc for doc in client.get("/api/documents", headers=admin).json()["items"]
+    }
+    assert docs[broken.json()["id"]]["evidence_status"] == "error"
+    assert "JSON válido" in docs[broken.json()["id"]]["evidence_error"]
+    assert docs[broken.json()["id"]]["evidence_attempts"] == 1
+    assert client.get("/api/evidence", headers=admin).json()["total"] == 0
+
+    # El error transitorio (502) se puede reintentar en auto hasta el tope.
+    assert any(
+        doc["id"] == broken.json()["id"] for doc in pending_documents(settings, include_errors=True)
+    )
+    with db(settings) as conn:
+        conn.execute(
+            "UPDATE evidence_document_state SET attempts = ? WHERE document_id = ?",
+            (evidence_module.AUTO_MAX_ATTEMPTS, broken.json()["id"]),
+        )
+    assert not any(
+        doc["id"] == broken.json()["id"] for doc in pending_documents(settings, include_errors=False)
+    )
+    assert not any(
+        doc["id"] == broken.json()["id"] for doc in pending_documents(settings, include_errors=True)
+    )
+
+    # Lote: procesa el texto bueno y marca la imagen como error permanente 422.
+    fake_nvidia.append(fake_payload(sample_records()))
+    started = client.post("/api/evidence/extract-all", headers=admin)
+    assert started.status_code == 202, started.text
+    status = wait_evidence_idle(client, admin)
+    assert status["run"]["processed"] == 1
+    assert status["run"]["records_created"] == 2
+    assert status["run"]["errors_count"] == 1
+    assert status["documents"]["error"] >= 1
+    docs = {
+        doc["id"]: doc for doc in client.get("/api/documents", headers=admin).json()["items"]
+    }
+    assert docs[bad.json()["id"]]["evidence_status"] == "error"
+    assert "Formato no soportado" in docs[bad.json()["id"]]["evidence_error"]
+    assert docs[bad.json()["id"]]["evidence_attempts"] == 1
+    # Un error permanente no se reintenta automáticamente ni en el lote manual.
+    assert not any(doc["id"] == bad.json()["id"] for doc in pending_documents(settings, include_errors=True))
+
+    # Rechazar todos los registros de un documento no hace que se reprocese solo.
+    items = client.get("/api/evidence", headers=admin).json()["items"]
+    for item in items:
+        if item["document_id"] == good.json()["id"]:
+            rejected = client.patch(
+                f"/api/evidence/{item['id']}", headers=admin, json={"status": "rechazado"}
+            )
+            assert rejected.status_code == 200
+    no_pending = client.post("/api/evidence/extract-all", headers=admin)
+    # El 502 ya agotó sus intentos y la imagen es error permanente: no hay cola.
+    assert no_pending.status_code == 200, no_pending.text
+    assert no_pending.json()["status"] == "sin_pendientes"
+    assert all(
+        item["status"] == "rechazado"
+        for item in client.get("/api/evidence", headers=admin).json()["items"]
+        if item["document_id"] == good.json()["id"]
+    )
+    # El documento con todos los registros rechazados no está en la cola.
+    assert not any(
+        doc["id"] == good.json()["id"] for doc in pending_documents(settings, include_errors=True)
+    )
+
+
+def test_pending_state_machine_permanent_and_empty(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    init_db(settings)
+    seed_admin(settings)
+    stamp = now_iso()
+    with db(settings) as conn:
+        admin = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+        conn.execute(
+            """INSERT INTO documents
+               (id, title, authors, year, territory, topic, filename, content_type,
+                size, sha256, storage_name, notes, uploaded_by, created_at)
+               VALUES ('doc_state', 'Estado', '', 2024, 'Loreto', '', 'x.txt',
+                       'text/plain', 10, 'sha', 'x.txt', '', ?, ?)""",
+            (admin["id"], stamp),
+        )
+    queue_document(settings, "doc_state")
+    assert [doc["id"] for doc in pending_documents(settings, include_errors=True)] == ["doc_state"]
+    assert claim_document(settings, "doc_state") is True
+    assert claim_document(settings, "doc_state") is False
+    assert pending_documents(settings, include_errors=True) == []
+    finish_document_error(settings, "doc_state", "PDF sin texto", permanent=True)
+    assert pending_documents(settings, include_errors=True) == []
+
+    queue_document(settings, "doc_state")
+    assert claim_document(settings, "doc_state") is True
+    finish_document_error(settings, "doc_state", "Error transitorio", permanent=False)
+    auto_docs = pending_documents(settings, include_errors=True)
+    assert [doc["id"] for doc in auto_docs] == ["doc_state"]
+    with db(settings) as conn:
+        conn.execute(
+            "UPDATE evidence_document_state SET attempts = ? WHERE document_id = 'doc_state'",
+            (evidence_module.AUTO_MAX_ATTEMPTS,),
+        )
+    assert pending_documents(settings, include_errors=False) == []
+    assert pending_documents(settings, include_errors=True) == []
+
+    assert claim_document(settings, "doc_state") is True
+    finish_document_success(settings, "doc_state", created=0, model="test/modelo")
+    assert pending_documents(settings, include_errors=True) == []
+    with db(settings) as conn:
+        row = conn.execute("SELECT * FROM evidence_document_state WHERE document_id = 'doc_state'").fetchone()
+    assert row["status"] == "sin_registros"
+    assert row["needs_extraction"] == 0
+
+
+def test_scheduler_processes_queued_documents_automatically(
+    tmp_path: Path, monkeypatch
+):
+    settings = make_settings(tmp_path, evidence_autorun=True)
+    init_db(settings)
+    seed_admin(settings)
+    raw = ("Estudio ecológico en Loreto sobre PM2.5 y mortalidad. " * 6).encode()
+    stored = save_bytes(settings, "paper.txt", raw)
+    document_id = "doc_auto_sched"
+    with db(settings) as conn:
+        admin = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+        conn.execute(
+            """INSERT INTO documents
+               (id, title, authors, year, territory, topic, filename, content_type,
+                size, sha256, storage_name, notes, uploaded_by, created_at)
+               VALUES (?, 'Paper automático', '', 2024, 'Loreto', '', 'paper.txt',
+                       ?, ?, ?, ?, '', ?, ?)""",
+            (
+                document_id,
+                stored.content_type,
+                stored.size,
+                stored.sha256,
+                stored.storage_name,
+                admin["id"],
+                now_iso(),
+            ),
+        )
+    queue_document(settings, document_id)
+
+    async def fake_nvidia(settings_obj, prompt, model):
+        assert "<documento>" in prompt
+        return fake_payload([sample_records()[0]]), model
+
+    monkeypatch.setattr(evidence_module, "AUTORUN_INITIAL_DELAY", 0.05)
+    monkeypatch.setattr(evidence_module, "AUTORUN_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(evidence_module, "_nvidia_evidence", fake_nvidia)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        deadline = time.time() + 5
+        status = None
+        while time.time() < deadline:
+            status = client.get("/api/evidence/status", headers=headers).json()
+            run = status.get("run")
+            if run and run["trigger"] == "auto" and run["status"] == "ok" and not status["running"]:
+                break
+            time.sleep(0.05)
+        assert status and status["run"], status
+        assert status["run"]["trigger"] == "auto"
+        assert status["run"]["status"] == "ok"
+        assert status["run"]["created_by"] is None
+        assert status["run"]["processed"] == 1
+        assert status["run"]["records_created"] == 1
+        assert status["records"]["pendiente"] == 1
+        assert status["records"]["aprobado"] == 0
+        with db(settings) as conn:
+            audit = conn.execute(
+                "SELECT * FROM audit_log WHERE action = 'evidence.extract_all' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        assert audit is not None
+        assert audit["user_id"] is None
+        assert "auto" in audit["detail"]
+
+
+def test_evidence_manager_concurrency_guards(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    init_db(settings)
+    seed_admin(settings)
+    stamp = now_iso()
+    with db(settings) as conn:
+        admin = conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+        conn.execute(
+            """INSERT INTO documents
+               (id, title, authors, year, territory, topic, filename, content_type,
+                size, sha256, storage_name, notes, uploaded_by, created_at)
+               VALUES ('doc_busy', 'Ocupado', '', 2024, 'Loreto', '', 'x.txt',
+                       'text/plain', 10, 'sha', 'x.txt', '', ?, ?)""",
+            (admin["id"], stamp),
+        )
+    queue_document(settings, "doc_busy")
+    manager = EvidenceManager(settings)
+    manager._running = True
+    with pytest.raises(evidence_module.EvidenceBusyError):
+        manager.start(trigger="manual")
+    manager._running = False
+    # Sin clave no corre el autorun ni vence la condición de ejecución.
+    settings.nvidia_api_key = None
+    assert manager._due() is False
+
+
+def test_bulk_approve_requires_confirm_role_filters_and_audit(
+    client: TestClient, fake_nvidia
+):
+    admin = admin_headers(client)
+    create_user(client, admin, "lector@test.local", "lector")
+    create_user(client, admin, "analista@test.local", "analista")
+    lector = login(client, "lector@test.local", "clave12345")
+    analista = login(client, "analista@test.local", "clave12345")
+    text = ("Estudio en Loreto y Lima sobre ambiente y salud. " * 6).encode()
+    first = upload_document(client, admin, content=text, title="Paper A")
+    second = upload_document(client, admin, content=text, title="Paper B")
+    fake_nvidia.extend([fake_payload(sample_records()), fake_payload(sample_records())])
+    assert client.post("/api/evidence/extract-all", headers=admin).status_code == 202
+    wait_evidence_idle(client, admin)
+    items = client.get("/api/evidence", headers=admin).json()["items"]
+    assert len(items) == 4
+    by_doc = {}
+    for item in items:
+        by_doc.setdefault(item["document_id"], []).append(item)
+    first_items = by_doc[first.json()["id"]]
+    second_items = by_doc[second.json()["id"]]
+
+    # Sin confirmación explícita no se aprueba nada; lector no tiene permiso.
+    no_confirm = client.post(
+        "/api/evidence/approve-bulk",
+        headers=analista,
+        json={"ids": [first_items[0]["id"]]},
+    )
+    assert no_confirm.status_code == 422
+    assert "confirmación explícita" in no_confirm.json()["detail"]
+    assert (
+        client.post(
+            "/api/evidence/approve-bulk",
+            headers=lector,
+            json={"ids": [first_items[0]["id"]], "confirm": True},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/evidence/approve-bulk",
+            headers=analista,
+            json={"confirm": True},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/evidence/approve-bulk",
+            headers=analista,
+            json={"ids": [first_items[0]["id"]], "all_visible": True, "confirm": True},
+        ).status_code
+        == 422
+    )
+
+    # Aprobar seleccionados: solo pendientes, con revisor y nota.
+    selected = client.post(
+        "/api/evidence/approve-bulk",
+        headers=analista,
+        json={
+            "ids": [first_items[0]["id"], first_items[1]["id"]],
+            "confirm": True,
+            "review_notes": "Revisados contra tabla 1.",
+        },
+    )
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["approved"] == 2
+    assert selected.json()["skipped"] == 0
+    after = {item["id"]: item for item in client.get("/api/evidence", headers=admin).json()["items"]}
+    for item in first_items:
+        assert after[item["id"]]["status"] == "aprobado"
+        assert after[item["id"]]["reviewer_name"] == "analista"
+        assert after[item["id"]]["reviewed_at"]
+        assert after[item["id"]]["review_notes"] == "Revisados contra tabla 1."
+    for item in second_items:
+        assert after[item["id"]]["status"] == "pendiente"
+
+    # Rechazar uno del segundo documento y aprobar todos los visibles de ese documento.
+    rejected_id = second_items[0]["id"]
+    assert (
+        client.patch(
+            f"/api/evidence/{rejected_id}",
+            headers=analista,
+            json={"status": "rechazado"},
+        ).status_code
+        == 200
+    )
+    bulk = client.post(
+        "/api/evidence/approve-bulk",
+        headers=analista,
+        json={
+            "all_visible": True,
+            "document_id": second.json()["id"],
+            "confirm": True,
+            "review_notes": "Aprobación en bloque tras revisión.",
+        },
+    )
+    assert bulk.status_code == 200, bulk.text
+    assert bulk.json()["approved"] == 1
+    after = {item["id"]: item for item in client.get("/api/evidence", headers=admin).json()["items"]}
+    assert after[rejected_id]["status"] == "rechazado"
+    assert after[second_items[1]["id"]]["status"] == "aprobado"
+    assert after[second_items[1]["id"]]["reviewer_name"] == "analista"
+
+    # Repetir sobre ids ya aprobados/rechazados no los modifica y cuenta omitidos.
+    repeated = client.post(
+        "/api/evidence/approve-bulk",
+        headers=analista,
+        json={"ids": [rejected_id, second_items[1]["id"]], "confirm": True},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["approved"] == 0
+    assert repeated.json()["skipped"] == 2
+
+    audit = client.get("/api/audit", headers=admin).json()["items"]
+    assert any(item["action"] == "evidence.bulk_approve" for item in audit)
+
+
+def test_evidence_progress_and_model_status(tmp_path: Path):
+    settings = make_settings(tmp_path, model_evidence=True)
+    seed_evidence_rows(
+        settings,
+        [
+            {
+                "territory": f"{index % 5 + 1:02d}",
+                "year": 2021,
+                "effect_direction": "aumenta",
+                "confidence": 80,
+            }
+            for index in range(5)
+        ],
+    )
+    progress = evidence_progress(settings)
+    assert progress["enabled"] is True
+    assert progress["approved_records"] == 5
+    assert progress["required_records"] == EVIDENCE_MIN_RECORDS
+    assert progress["records_remaining"] == EVIDENCE_MIN_RECORDS - 5
+    assert progress["territories"] == 5
+    assert progress["required_territories"] == EVIDENCE_MIN_TERRITORIES
+    assert progress["territories_remaining"] == EVIDENCE_MIN_TERRITORIES - 5
+    assert progress["meets_thresholds"] is False
+    assert "faltan 15" in progress["reason"]
+    assert settings.model_evidence is True
+
+    app = create_app(settings)
+    with TestClient(app) as client:
+        headers = admin_headers(client)
+        payload = client.get("/api/model/status", headers=headers).json()
+        training = payload["training"]
+        assert training["evidence_enabled"] is True
+        assert training["evidence"]["approved_records"] == 5
+        assert training["evidence"]["records_remaining"] == EVIDENCE_MIN_RECORDS - 5
+        assert training["evidence"]["territories_remaining"] == EVIDENCE_MIN_TERRITORIES - 5
+        assert training["evidence"]["meets_thresholds"] is False
+        # Sin evidencia suficiente, la corrida declara evidence_used=false con motivo.
+        feature = build_evidence_feature(settings)
+        assert feature.used is False
+        assert "registro(s) aprobado(s)" in feature.reason
+        summary = evidence_summary(feature)
+        assert summary["used"] is False
+        assert summary["thresholds"]["min_records"] == EVIDENCE_MIN_RECORDS
+        assert summary["thresholds"]["min_territories"] == EVIDENCE_MIN_TERRITORIES
