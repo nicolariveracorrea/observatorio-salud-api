@@ -60,6 +60,27 @@ services:
         value: "40"
       - key: OBS_PAPERS_REQUEST_INTERVAL_MS
         value: "500"
+      # Conector SENAMHI (Fase 2A): datos públicos oficiales sin login ni
+      # bypass. Auto-run al arrancar/despertar Render si toca; en Render free
+      # el disco es efímero y el servicio se duerme por inactividad.
+      - key: OBS_SENAMHI_ENABLED
+        value: "1"
+      - key: OBS_SENAMHI_AUTORUN
+        value: "1"
+      - key: OBS_SENAMHI_INTERVAL_MINUTES
+        value: "60"
+      - key: OBS_SENAMHI_INITIAL_DELAY
+        value: "3"
+      - key: OBS_SENAMHI_TIMEOUT_SECONDS
+        value: "25"
+      - key: OBS_SENAMHI_REQUEST_INTERVAL_MS
+        value: "350"
+      - key: OBS_SENAMHI_MAX_RETRIES
+        value: "3"
+      - key: OBS_SENAMHI_HISTORY_ENABLED
+        value: "1"
+      - key: OBS_SENAMHI_MET_HISTORY_ENABLED
+        value: "1"
       # Reentrenamiento automático con el panel estructurado versionado.
       - key: OBS_MODEL_AUTOTRAIN
         value: "1"

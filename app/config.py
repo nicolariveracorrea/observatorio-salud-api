@@ -51,6 +51,16 @@ def _env_optional_int(name: str) -> int | None:
         return None
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def _env_path(name: str, default: Path) -> Path:
     raw = os.getenv(name)
     return Path(raw).expanduser().resolve() if raw else default
@@ -178,6 +188,42 @@ class Settings:
             "+https://nicolariveracorrea.github.io/observatorio-salud-pwa/)"
         ).strip()
     )
+    # Conector SENAMHI (Fase 2A): datos públicos oficiales de temperatura y
+    # calidad del aire, sin login ni bypass. El auto-run queda desactivado por
+    # defecto solo en entorno de pruebas; en desarrollo/producción el default
+    # operativo es 1 (cada 60 min).
+    senamhi_enabled: bool = field(default_factory=lambda: _env_bool("OBS_SENAMHI_ENABLED", True))
+    senamhi_autorun: bool | None = field(
+        default_factory=lambda: _env_optional_bool("OBS_SENAMHI_AUTORUN")
+    )
+    senamhi_interval_minutes: int = field(
+        default_factory=lambda: _env_int("OBS_SENAMHI_INTERVAL_MINUTES", 60)
+    )
+    senamhi_initial_delay_seconds: float = field(
+        default_factory=lambda: _env_float("OBS_SENAMHI_INITIAL_DELAY", 3.0)
+    )
+    senamhi_timeout_seconds: int = field(
+        default_factory=lambda: _env_int("OBS_SENAMHI_TIMEOUT_SECONDS", 25)
+    )
+    senamhi_request_interval_ms: int = field(
+        default_factory=lambda: _env_int("OBS_SENAMHI_REQUEST_INTERVAL_MS", 350)
+    )
+    senamhi_max_retries: int = field(
+        default_factory=lambda: _env_int("OBS_SENAMHI_MAX_RETRIES", 3)
+    )
+    senamhi_history_enabled: bool = field(
+        default_factory=lambda: _env_bool("OBS_SENAMHI_HISTORY_ENABLED", True)
+    )
+    senamhi_met_history_enabled: bool = field(
+        default_factory=lambda: _env_bool("OBS_SENAMHI_MET_HISTORY_ENABLED", True)
+    )
+    senamhi_user_agent: str = field(
+        default_factory=lambda: (
+            os.getenv("OBS_SENAMHI_USER_AGENT")
+            or "ObservatorioSaludTerritorial/1.0 (SENAMHI public open-data; "
+            "+https://nicolariveracorrea.github.io/observatorio-salud-pwa/)"
+        ).strip()
+    )
     model_artifact_dir: Path | None = None
     model_active_summary_path: Path | None = None
 
@@ -247,6 +293,19 @@ class Settings:
         self.papers_request_interval_ms = max(
             0, min(10_000, int(self.papers_request_interval_ms))
         )
+        if self.senamhi_autorun is None:
+            # En pruebas el auto-run queda inactivo salvo activación explícita;
+            # el default operativo (development/production) es 1.
+            self.senamhi_autorun = False if self.env == "test" else True
+        self.senamhi_interval_minutes = max(1, min(1440, int(self.senamhi_interval_minutes)))
+        self.senamhi_initial_delay_seconds = max(
+            0.0, min(300.0, float(self.senamhi_initial_delay_seconds))
+        )
+        self.senamhi_timeout_seconds = max(5, min(120, int(self.senamhi_timeout_seconds)))
+        self.senamhi_request_interval_ms = max(
+            0, min(10_000, int(self.senamhi_request_interval_ms))
+        )
+        self.senamhi_max_retries = max(1, min(8, int(self.senamhi_max_retries)))
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

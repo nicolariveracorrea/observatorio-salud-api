@@ -90,6 +90,17 @@ from .papers import (
     papers_available,
     recover_stale_papers,
 )
+from .senamhi import (
+    SenamhiBusyError,
+    SenamhiManager,
+    SenamhiUnavailableError,
+    list_monthly as list_senamhi_monthly,
+    list_observations as list_senamhi_observations,
+    list_senamhi_runs,
+    mark_stale_senamhi_runs,
+    senamhi_available,
+    senamhi_status_payload,
+)
 from .security import (
     ROLE_RANK,
     hash_password,
@@ -398,6 +409,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     evidence_manager.training_manager = training_manager
     papers_manager = PapersManager(settings)
     papers_manager.evidence_manager = evidence_manager
+    senamhi_manager = SenamhiManager(settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -410,6 +422,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         recover_stale_evidence(settings)
         mark_stale_paper_runs(settings)
         recover_stale_papers(settings)
+        mark_stale_senamhi_runs(settings)
         try:
             # Candidatos creados antes de la promoción automática: si cumplen
             # los guardrails, se promueven al arrancar sin intervención humana.
@@ -425,12 +438,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         app.state.training = training_manager
         app.state.evidence = evidence_manager
         app.state.papers = papers_manager
+        app.state.senamhi = senamhi_manager
         bot_manager.start_autorun()
         training_manager.start_autorun()
         evidence_manager.start_autorun()
+        senamhi_manager.start_autorun()
         try:
             yield
         finally:
+            await senamhi_manager.shutdown()
             await bot_manager.shutdown()
             await training_manager.shutdown()
             await evidence_manager.shutdown()
@@ -449,6 +465,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.state.training = training_manager
     app.state.evidence = evidence_manager
     app.state.papers = papers_manager
+    app.state.senamhi = senamhi_manager
 
     app.add_middleware(
         CORSMiddleware,
@@ -521,6 +538,11 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "papers_enabled": bool(settings.papers_enabled),
             "papers_available": bool(papers_available()),
             "papers_running": bool(papers_manager.running),
+            "senamhi_enabled": bool(settings.senamhi_enabled),
+            "senamhi_available": bool(senamhi_available()),
+            "senamhi_running": bool(senamhi_manager.running),
+            "senamhi_autorun": bool(settings.senamhi_autorun),
+            "senamhi_interval_minutes": int(settings.senamhi_interval_minutes),
             "time": _now(),
         }
 
@@ -1472,6 +1494,248 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 _client_ip(request),
             )
         return updated
+
+    # ------------------------------------------------------------------ fuentes
+    def _start_senamhi_sync(
+        user: dict[str, Any],
+        request: Request,
+        *,
+        via: str = "senamhi",
+    ) -> dict[str, Any]:
+        manager: SenamhiManager = request.app.state.senamhi
+        ip = _client_ip(request)
+        if not settings.senamhi_enabled or not senamhi_available():
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "senamhi.sync",
+                    "senamhi",
+                    "sync",
+                    f"error: conector desactivado o sin httpx (via={via})",
+                    ip,
+                )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "El conector SENAMHI está desactivado o falta la dependencia "
+                    "httpx en el servidor."
+                ),
+            )
+        try:
+            run_id = manager.start(trigger="manual", user_id=user["id"], ip=ip)
+        except SenamhiBusyError as exc:
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "senamhi.sync",
+                    "senamhi",
+                    "sync",
+                    f"rechazado 409: {str(exc)[:300]} (via={via})",
+                    ip,
+                )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SenamhiUnavailableError as exc:
+            with db(settings) as conn:
+                _audit(
+                    conn,
+                    user["id"],
+                    "senamhi.sync",
+                    "senamhi",
+                    "sync",
+                    f"error 503: {str(exc)[:300]} (via={via})",
+                    ip,
+                )
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        with db(settings) as conn:
+            _audit(
+                conn,
+                user["id"],
+                "senamhi.sync",
+                "senamhi",
+                run_id,
+                (
+                    "Sincronización SENAMHI iniciada en segundo plano "
+                    f"(via={via}; endpoints públicos oficiales; sin login ni bypass; "
+                    "no modifica datasets base, índice ni modelo)"
+                ),
+                ip,
+            )
+        return {
+            "run_id": run_id,
+            "status": "running",
+            "message": (
+                "Sincronización SENAMHI iniciada en segundo plano. Consulta "
+                "/api/senamhi/status para el avance y los conteos reales."
+            ),
+        }
+
+    def _sources_status_payload(request: Request) -> dict[str, Any]:
+        evidence_manager: EvidenceManager = request.app.state.evidence
+        papers_manager: PapersManager = request.app.state.papers
+        training_manager: TrainingManager = request.app.state.training
+        bot_manager: BotManager = request.app.state.bot
+        senamhi_manager: SenamhiManager = request.app.state.senamhi
+        with db(settings) as conn:
+            datasets_count = int(
+                conn.execute("SELECT COUNT(*) AS n FROM datasets").fetchone()["n"]
+            )
+            observations_count = int(
+                conn.execute("SELECT COUNT(*) AS n FROM observations").fetchone()["n"]
+            )
+        return {
+            "generated_at": _now(),
+            "senamhi": senamhi_status_payload(settings, senamhi_manager),
+            "papers": paper_status_payload(settings, papers_manager),
+            "evidence": {
+                "enabled": bool(settings.nvidia_api_key),
+                "nvidia_configured": bool(settings.nvidia_api_key),
+                "running": bool(evidence_manager.running),
+                "run_id": evidence_manager.run_id,
+                "autorun": bool(settings.evidence_autorun),
+                "interval_minutes": int(settings.evidence_interval_minutes),
+                "auto_approve": bool(settings.evidence_auto_approve),
+                "auto_approve_min_confidence": int(
+                    settings.evidence_auto_approve_min_confidence
+                ),
+                "latest": latest_evidence_run(settings),
+                "counts": evidence_counts(settings),
+                "approvals": evidence_approval_counts(settings),
+            },
+            "radar": {
+                "enabled": bool(settings.bot_enabled),
+                "running": bool(bot_manager.running),
+                "autorun": bool(settings.bot_autorun),
+                "interval_minutes": int(settings.bot_interval_minutes),
+                "next_run": bot_manager.next_run_at(),
+                "latest": latest_run(settings),
+            },
+            "model": {
+                "available": bool(training_available().get("available")),
+                "message": training_available().get("message", ""),
+                "running": bool(training_manager.running),
+                "next_run": training_manager.next_run_at(),
+                "latest": latest_model_run(settings),
+                "autotrain": bool(settings.model_autotrain),
+                "autopromote": bool(settings.model_autopromote),
+                "evidence_enabled": bool(settings.model_evidence),
+            },
+            "datasets": {
+                "count": datasets_count,
+                "observations": observations_count,
+                "note": "Carga manual validada; no cambia automáticamente el dashboard estático.",
+            },
+        }
+
+    @app.post("/api/senamhi/sync", status_code=202)
+    async def senamhi_sync(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        return _start_senamhi_sync(user, request, via="senamhi")
+
+    @app.get("/api/senamhi/status")
+    def senamhi_status_endpoint(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        manager: SenamhiManager = request.app.state.senamhi
+        return senamhi_status_payload(settings, manager)
+
+    @app.get("/api/senamhi/runs")
+    def senamhi_runs_endpoint(
+        request: Request,
+        authorization: str | None = Header(None),
+        limit: int = Query(20, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        return list_senamhi_runs(settings, limit=limit, offset=offset)
+
+    @app.get("/api/senamhi/observations")
+    def senamhi_observations_endpoint(
+        request: Request,
+        authorization: str | None = Header(None),
+        date_from: str = Query("", max_length=10),
+        date_to: str = Query("", max_length=10),
+        station_id: str = Query("", max_length=120),
+        department: str = Query("", max_length=120),
+        variable: str = Query("", max_length=40),
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        try:
+            return list_senamhi_observations(
+                settings,
+                date_from=date_from,
+                date_to=date_to,
+                station_id=station_id,
+                department=department,
+                variable=variable,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/senamhi/monthly")
+    def senamhi_monthly_endpoint(
+        request: Request,
+        authorization: str | None = Header(None),
+        department: str = Query("", max_length=120),
+        year: int | None = Query(None, ge=2000, le=2100),
+        month: int | None = Query(None, ge=1, le=12),
+        variable: str = Query("", max_length=40),
+        station_id: str = Query("", max_length=120),
+        level: str = Query("", max_length=20),
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+    ):
+        _current_user(request, authorization)
+        try:
+            return list_senamhi_monthly(
+                settings,
+                department=department,
+                year=year,
+                month=month,
+                variable=variable,
+                station_id=station_id,
+                level=level,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/sources/status")
+    def sources_status(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        return _sources_status_payload(request)
+
+    @app.get("/api/sources/sync")
+    def sources_sync_status(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        _current_user(request, authorization)
+        return _sources_status_payload(request)
+
+    @app.post("/api/sources/sync", status_code=202)
+    async def sources_sync_trigger(
+        request: Request,
+        authorization: str | None = Header(None),
+    ):
+        user = _current_user(request, authorization)
+        _require_role(user, "analista")
+        return _start_senamhi_sync(user, request, via="sources")
 
     # ------------------------------------------------------------------ papers
     @app.post("/api/papers/recover", status_code=202)

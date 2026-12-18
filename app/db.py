@@ -331,6 +331,123 @@ CREATE TABLE IF NOT EXISTS model_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_model_runs_started ON model_runs(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_model_runs_status ON model_runs(status);
+
+-- Fase 2A (v7): conector SENAMHI. Tablas nuevas y aditivas; no modifican las
+-- tablas base del observatorio, datasets ni el modelo.
+CREATE TABLE IF NOT EXISTS senamhi_stations (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'senamhi',
+    station_code TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    department TEXT NOT NULL DEFAULT 'DESCONOCIDO',
+    department_code TEXT NOT NULL DEFAULT '',
+    province TEXT NOT NULL DEFAULT '',
+    district TEXT NOT NULL DEFAULT '',
+    latitude REAL,
+    longitude REAL,
+    altitude_m REAL,
+    network TEXT NOT NULL DEFAULT '',
+    department_source TEXT NOT NULL DEFAULT 'unknown',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    raw_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_senamhi_stations_dept
+    ON senamhi_stations(department_code, department);
+CREATE INDEX IF NOT EXISTS idx_senamhi_stations_code
+    ON senamhi_stations(station_code);
+
+CREATE TABLE IF NOT EXISTS senamhi_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station_id TEXT NOT NULL REFERENCES senamhi_stations(id) ON DELETE CASCADE,
+    variable TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    value REAL NOT NULL,
+    observed_at TEXT NOT NULL,
+    observed_date TEXT NOT NULL,
+    observed_hour INTEGER,
+    period_type TEXT NOT NULL CHECK (period_type IN ('instant', 'hourly', 'daily')),
+    quality TEXT NOT NULL DEFAULT 'reportado_senamhi',
+    source_url TEXT NOT NULL DEFAULT '',
+    raw_hash TEXT NOT NULL DEFAULT '',
+    raw_excerpt TEXT NOT NULL DEFAULT '',
+    ingested_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (station_id, variable, observed_at, period_type)
+);
+CREATE INDEX IF NOT EXISTS idx_senamhi_obs_station
+    ON senamhi_observations(station_id, variable, observed_at);
+CREATE INDEX IF NOT EXISTS idx_senamhi_obs_date
+    ON senamhi_observations(observed_date, variable);
+CREATE INDEX IF NOT EXISTS idx_senamhi_obs_variable
+    ON senamhi_observations(variable, observed_at DESC);
+
+CREATE TABLE IF NOT EXISTS senamhi_monthly (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    level TEXT NOT NULL CHECK (level IN ('station', 'department')),
+    station_id TEXT NOT NULL DEFAULT '',
+    department TEXT NOT NULL DEFAULT 'DESCONOCIDO',
+    department_code TEXT NOT NULL DEFAULT '',
+    variable TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    month INTEGER NOT NULL CHECK (month BETWEEN 1 AND 12),
+    aggregation TEXT NOT NULL DEFAULT 'mean',
+    unit TEXT NOT NULL DEFAULT '',
+    value REAL,
+    observations_count INTEGER NOT NULL DEFAULT 0,
+    days_covered INTEGER NOT NULL DEFAULT 0,
+    days_in_month INTEGER NOT NULL DEFAULT 0,
+    missing_days INTEGER NOT NULL DEFAULT 0,
+    coverage_pct REAL NOT NULL DEFAULT 0,
+    stations_observed INTEGER NOT NULL DEFAULT 0,
+    is_complete INTEGER NOT NULL DEFAULT 0 CHECK (is_complete IN (0, 1)),
+    computed_at TEXT NOT NULL,
+    UNIQUE (level, station_id, department, variable, year, month)
+);
+CREATE INDEX IF NOT EXISTS idx_senamhi_monthly_period
+    ON senamhi_monthly(year DESC, month DESC, level);
+CREATE INDEX IF NOT EXISTS idx_senamhi_monthly_dept
+    ON senamhi_monthly(department_code, variable, year, month);
+
+CREATE TABLE IF NOT EXISTS senamhi_runs (
+    id TEXT PRIMARY KEY,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    status TEXT NOT NULL CHECK (status IN ('running', 'ok', 'partial', 'error')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    found INTEGER NOT NULL DEFAULT 0,
+    new_count INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0,
+    duplicates INTEGER NOT NULL DEFAULT 0,
+    errors_count INTEGER NOT NULL DEFAULT 0,
+    retries INTEGER NOT NULL DEFAULT 0,
+    invalid_count INTEGER NOT NULL DEFAULT 0,
+    stations_count INTEGER NOT NULL DEFAULT 0,
+    variables_json TEXT NOT NULL DEFAULT '',
+    sources_json TEXT NOT NULL DEFAULT '',
+    errors_json TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    next_run_at TEXT,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_senamhi_runs_started ON senamhi_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_senamhi_runs_status ON senamhi_runs(status);
+
+CREATE TABLE IF NOT EXISTS senamhi_raw (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES senamhi_runs(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    fetched_at TEXT NOT NULL,
+    http_status INTEGER NOT NULL DEFAULT 0,
+    bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    content_encoding TEXT NOT NULL DEFAULT 'zlib',
+    content BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_senamhi_raw_run ON senamhi_raw(run_id);
 """
 
 # Columnas agregadas después de la primera versión del esquema. Se aplican con
@@ -411,7 +528,9 @@ def init_db(settings: Settings) -> None:
                 conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {ddl}")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_doi ON documents(doi)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_pmcid ON documents(pmcid)")
-        conn.execute("PRAGMA user_version = 6")
+        # Migración aditiva v6→v7: tablas del conector SENAMHI (se crean con
+        # SCHEMA; aquí solo se marca la versión sin tocar datos previos).
+        conn.execute("PRAGMA user_version = 7")
 
 
 def seed_admin(settings: Settings) -> None:

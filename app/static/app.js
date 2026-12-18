@@ -34,9 +34,12 @@ const state = {
   modelTimer: null,
   modelRefreshTimer: null,
   modelRefreshInFlight: false,
+  sourcesTimer: null,
+  sourcesPollInFlight: false,
 };
 const PAGES = {
   resumen: { title: "Resumen", icon: "◧" },
+  fuentes: { title: "Fuentes", icon: "◫" },
   datos: { title: "Datos", icon: "▤" },
   documentos: { title: "Documentos", icon: "▣" },
   evidencia: { title: "Evidencia", icon: "◇" },
@@ -97,7 +100,7 @@ function findingStatusLabel(status) {
   return { nuevo: "Nuevo", guardado: "Guardado en Documentos", descartado: "Descartado" }[status] || status || "—";
 }
 function runStatusLabel(status) {
-  return { running: "En curso", ok: "Completado", error: "Error" }[status] || status || "—";
+  return { running: "En curso", ok: "Completado", partial: "Parcial", error: "Error" }[status] || status || "—";
 }
 function sourceLabel(source) {
   return { pubmed: "PubMed", news: "Google News" }[source] || source || "Fuente";
@@ -180,7 +183,9 @@ async function api(path, options = {}) {
   const data = type.includes("application/json") ? await response.json() : await response.text();
   if (!response.ok) {
     if (response.status === 401) handleUnauthorized();
-    throw new Error(detailText(data) || `Error ${response.status}`);
+    const error = new Error(detailText(data) || `Error ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -241,6 +246,7 @@ async function navigate(page) {
   stopRadarPolling();
   stopModelPolling();
   stopEvidencePolling();
+  stopSourcesPolling();
   if (!PAGES[page] || (PAGES[page].admin && state.user.role !== "admin")) page = "resumen";
   state.page = page;
   $("#pageTitle").textContent = PAGES[page].title;
@@ -249,6 +255,7 @@ async function navigate(page) {
   $("#page").innerHTML = `<div class="empty"><b>Cargando…</b>Preparando la información.</div>`;
   try {
     if (page === "resumen") await renderResumen();
+    if (page === "fuentes") await renderFuentes();
     if (page === "datos") await renderDatos();
     if (page === "documentos") await renderDocumentos();
     if (page === "evidencia") await renderEvidencia();
@@ -1440,6 +1447,369 @@ async function renderModelo() {
   if (button) button.addEventListener("click", startModelTraining);
   startModelAutoRefresh();
   if (training.running) scheduleModelPolling();
+}
+
+/* ---------------------------------------------------------------- fuentes */
+function stopSourcesPolling() {
+  if (state.sourcesTimer) {
+    clearTimeout(state.sourcesTimer);
+    state.sourcesTimer = null;
+  }
+  state.sourcesPollInFlight = false;
+}
+
+function scheduleSourcesPolling(delay = 20000) {
+  if (state.page !== "fuentes" || state.sourcesTimer) return;
+  state.sourcesTimer = setTimeout(async () => {
+    state.sourcesTimer = null;
+    if (state.page !== "fuentes") return;
+    if (state.sourcesPollInFlight) {
+      scheduleSourcesPolling(3000);
+      return;
+    }
+    state.sourcesPollInFlight = true;
+    try {
+      await loadFuentes({ silent: true });
+    } finally {
+      state.sourcesPollInFlight = false;
+    }
+  }, delay);
+}
+
+function fuenteStatusLabel(status) {
+  return {
+    ok: "Correcto",
+    partial: "Parcial",
+    error: "Error",
+    disabled: "Desactivado",
+    unavailable: "No disponible",
+    pending: "Pendiente",
+    running: "En curso",
+  }[status] || status || "—";
+}
+
+function fuenteStatusClass(status) {
+  if (status === "ok") return "ok";
+  if (status === "error") return "bad";
+  if (status === "partial" || status === "disabled" || status === "unavailable") return "warn";
+  return "info";
+}
+
+function fuentesVariableMeta(s) {
+  return Array.isArray(s?.variables) ? s.variables : [];
+}
+
+async function renderFuentes() {
+  const canSync = state.user.role !== "lector";
+  $("#page").innerHTML = `
+    <div class="page-head">
+      <div>
+        <h2>Fuentes oficiales · SENAMHI</h2>
+        <p>Conector real y autónomo de datos públicos del SENAMHI (temperatura, calidad del aire y red meteorológica SEA). Consulta las páginas oficiales sin login ni bypass; es una capa separada que no modifica datasets base, índice, evidencia ni modelo.</p>
+      </div>
+      <div class="actions">
+        ${canSync ? `<button class="btn primary" id="senamhiSync" type="button">Sincronizar SENAMHI</button>` : `<span class="badge info">Solo lectura</span>`}
+        <a class="btn ghost" href="#auditoria">Ver auditoría</a>
+      </div>
+    </div>
+    <div id="fuentesAlert"></div>
+    <section class="card mb">
+      <div class="card-head">
+        <div><h3>Estado del conector</h3><div class="sub" id="fuentesSub">Consultando estado real del servidor…</div></div>
+        <span class="badge" id="fuentesBadge">Cargando…</span>
+      </div>
+      <div class="card-body" id="fuentesStatus"><div class="empty">Cargando estado de fuentes…</div></div>
+    </section>
+    <section class="grid k4 mb" id="fuentesKpis"></section>
+    <section class="card mb">
+      <div class="card-head"><div><h3>Variables monitoreadas</h3><div class="sub">Disponibilidad y registros normalizados por variable</div></div></div>
+      <div class="table-wrap" id="fuentesVariables"><div class="empty">Cargando variables…</div></div>
+    </section>
+    <section class="card mb">
+      <div class="card-head"><div><h3>Fuentes y errores de la última corrida</h3><div class="sub">Temperatura nacional, calidad del aire y red meteorológica SEA</div></div></div>
+      <div class="card-body" id="fuentesSources"><div class="empty">Cargando fuentes…</div></div>
+    </section>
+    <section class="grid k2 mb">
+      <div class="card">
+        <div class="card-head"><div><h3>Observaciones recientes</h3><div class="sub" id="fuentesObsSub">—</div></div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Estación</th><th>Depto</th><th>Fecha</th><th>Variable</th><th class="num">Valor</th><th>Unidad</th></tr></thead>
+            <tbody id="fuentesObsBody"><tr><td colspan="6" class="empty">Cargando observaciones…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h3>Agregados mensuales por estación</h3><div class="sub" id="fuentesMonthlySub">—</div></div></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Estación</th><th>Depto</th><th>Mes</th><th>Variable</th><th class="num">Valor</th><th>Cobertura</th><th>Estado</th></tr></thead>
+            <tbody id="fuentesMonthlyBody"><tr><td colspan="7" class="empty">Cargando agregados…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    <section class="card mb">
+      <div class="card-head"><div><h3>Historial de corridas</h3><div class="sub" id="fuentesRunsSub">—</div></div></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Inicio</th><th>Disparo</th><th>Estado</th><th class="num">Encontrados</th><th class="num">Nuevos</th><th class="num">Actualizados</th><th class="num">Duplicados</th><th class="num">Invalidos</th><th class="num">Errores</th><th class="num">Reintentos</th><th class="num">Duración</th><th>Mensaje</th></tr></thead>
+          <tbody id="fuentesRunsBody"><tr><td colspan="12" class="empty">Cargando corridas…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head"><div><h3>Metodología, límites y otras fuentes</h3><div class="sub">Open data público sin login · Render free: servicio duerme y disco efímero</div></div></div>
+      <div class="card-body" id="fuentesMethodology"><div class="empty">Cargando metodología…</div></div>
+    </section>`;
+  const syncButton = $("#senamhiSync");
+  if (syncButton) syncButton.onclick = syncSenamhiNow;
+  await loadFuentes();
+}
+
+async function loadFuentes({ silent = false } = {}) {
+  if (state.page !== "fuentes") return;
+  try {
+    const results = await Promise.allSettled([
+      api("/sources/status"),
+      api("/senamhi/observations?limit=12"),
+      api("/senamhi/monthly?level=station&limit=12"),
+    ]);
+    if (state.page !== "fuentes") return;
+    if (results[0].status !== "fulfilled") throw results[0].reason;
+    const body = results[0].value;
+    const s = body.senamhi || {};
+    renderFuentesStatus(body);
+    renderFuentesVariables(s);
+    renderFuentesSources(s);
+    renderFuentesObs(results[1].status === "fulfilled" ? results[1].value : null);
+    renderFuentesMonthly(results[2].status === "fulfilled" ? results[2].value : null);
+    renderFuentesRuns(s);
+    renderFuentesMethodology(body);
+    const button = $("#senamhiSync");
+    if (button) {
+      button.disabled = Boolean(s.running) || !s.enabled || !s.available;
+      button.textContent = s.running ? "Sincronizando…" : !s.enabled ? "SENAMHI desactivado" : "Sincronizar SENAMHI";
+    }
+    scheduleSourcesPolling(s.running ? 2500 : 20000);
+  } catch (error) {
+    stopSourcesPolling();
+    if (!silent && state.page === "fuentes") {
+      $("#fuentesStatus").innerHTML = `<div class="banner warn"><div class="b-ico">!</div><div><b>No se pudo consultar el estado de fuentes.</b>${esc(error.message)}</div></div>`;
+      $("#fuentesBadge").className = "badge bad";
+      $("#fuentesBadge").textContent = "Sin conexión";
+    } else {
+      toast(error.message, "bad");
+      scheduleSourcesPolling(10000);
+    }
+  }
+}
+
+function renderFuentesStatus(body) {
+  const s = body.senamhi || {};
+  const c = s.counts || {};
+  const latest = s.latest;
+  const running = Boolean(s.running);
+  const enabled = Boolean(s.enabled);
+  const available = Boolean(s.available);
+  let badgeClass = "ok";
+  let badgeText = "Activo";
+  if (running) { badgeClass = "info"; badgeText = "Sincronizando…"; }
+  else if (!enabled) { badgeClass = "warn"; badgeText = "Desactivado"; }
+  else if (!available) { badgeClass = "bad"; badgeText = "No disponible"; }
+  const badge = $("#fuentesBadge");
+  if (badge) { badge.className = "badge " + badgeClass; badge.textContent = badgeText; }
+  const sub = $("#fuentesSub");
+  if (sub) {
+    sub.textContent = `Auto-run ${s.autorun ? `cada ${s.interval_minutes} min` : "desactivado"} · historial ${s.met_history_enabled ? "SEA Lima activo" : "SEA Lima desactivado"} · ${s.history_enabled ? "serie diaria activa" : "serie diaria desactivada"}`;
+  }
+  const variables = fuentesVariableMeta(s);
+  const availableVars = variables.filter((v) => v.available).length;
+  const latestText = latest
+    ? `${fmtDate(latest.started_at, true)} · ${runStatusLabel(latest.status)}`
+    : "Sin sincronizaciones todavía";
+  const nextText = s.next_run
+    ? fmtDate(s.next_run, true)
+    : s.autorun ? "—" : "Auto-run desactivado";
+  $("#fuentesStatus").innerHTML = `
+    <div class="radar-stat-grid">
+      <div><small>Última sincronización</small><b>${esc(latestText)}</b><span>${latest ? `${esc(latest.trigger)} · ${fmtNum(latest.found)} encontrados · ${fmtNum(latest.new)} nuevos · ${fmtNum(latest.updated)} actualizados · ${fmtNum(latest.duplicates)} duplicados` : "El conector aún no registra corridas."}</span></div>
+      <div><small>Próxima ejecución</small><b>${esc(nextText)}</b><span>${s.autorun ? `Auto-run cada ${s.interval_minutes} min; se ejecuta al arrancar/despertar el servidor si toca.` : "Puedes lanzar una sincronización manual con el botón superior."}</span></div>
+      <div><small>Última corrida: errores y reintentos</small><b>${latest ? `${fmtNum(latest.errors_count)} error(es) · ${fmtNum(latest.retries)} reintento(s) · ${fmtNum(latest.invalid_count)} inválido(s)` : "—"}</b><span>${latest ? `Duración ${latest.duration_ms != null ? (Number(latest.duration_ms) / 1000).toFixed(1) + " s" : "—"}` : "Sin datos"}</span></div>
+      <div><small>Registro y trazabilidad</small><b>${latest ? esc(latest.id) : "—"}</b><span>Crudo zlib + SHA-256 + normalizado; sin PII. No modifica datasets base ni modelo.</span></div>
+    </div>
+    ${latest && latest.message ? `<p class="note mt">${esc(latest.message)}</p>` : ""}
+    ${!s.enabled ? `<p class="note mt">Conector desactivado en el servidor (OBS_SENAMHI_ENABLED=0).</p>` : ""}
+    ${s.enabled && !s.available ? `<p class="note mt">Falta la dependencia httpx en el servidor; el conector no puede ejecutarse.</p>` : ""}`;
+  const kpis = [
+    ["Estaciones", fmtNum(c.stations), `${fmtNum(c.stations_known_department)} con departamento · ${fmtNum(c.stations_unknown_department)} desconocido`, "var(--blue)"],
+    ["Observaciones", fmtNum(c.observations), `${esc(c.date_min || "—")} → ${esc(c.date_max || "—")}`, "var(--green)"],
+    ["Cobertura departamental", `${fmtNum(c.departments_covered)}/${fmtNum(c.departments_expected)}`, `${fmtNum(c.monthly_station_rows)} agregados por estación · ${fmtNum(c.monthly_department_rows)} por departamento`, "var(--amber)"],
+    ["Variables con datos", `${fmtNum(availableVars)}/${fmtNum(variables.length)}`, "Incluye temperatura, precipitación y calidad del aire", "var(--purple)"],
+  ];
+  $("#fuentesKpis").innerHTML = kpis.map(([label, value, note, color]) => `<div class="card kpi" style="--c:${color}"><small>${esc(label)}</small><b>${value}</b><span>${note}</span></div>`).join("");
+}
+
+function renderFuentesVariables(s) {
+  const variables = fuentesVariableMeta(s);
+  if (!variables.length) {
+    $("#fuentesVariables").innerHTML = `<div class="empty">Sin metadatos de variables.</div>`;
+    return;
+  }
+  $("#fuentesVariables").innerHTML = `<table>
+    <thead><tr><th>Variable</th><th>Unidad</th><th>Agregación mensual</th><th class="num">Observaciones</th><th class="num">Agregados mensuales</th><th>Disponibilidad real</th></tr></thead>
+    <tbody>${variables.map((v) => `<tr>
+      <td><b>${esc(v.label)}</b></td><td>${esc(v.unit)}</td>
+      <td>${v.aggregation === "cumulative" ? "Acumulado (suma)" : "Promedio"}</td>
+      <td class="num">${fmtNum(v.records)}</td><td class="num">${fmtNum(v.monthly_records)}</td>
+      <td><span class="badge ${v.available ? "ok" : "warn"}">${v.available ? "Con datos" : "Sin datos"}</span>${v.note ? `<div class="note">${esc(v.note)}</div>` : ""}</td>
+    </tr>`).join("")}</tbody></table>`;
+}
+
+function renderFuentesSources(s) {
+  const entries = Object.entries(s.sources || {});
+  const errors = Array.isArray(s.errors) ? s.errors : [];
+  const errorHtml = errors.length
+    ? `<div class="banner warn mt"><div class="b-ico">!</div><div><b>Errores/avisos de la última corrida</b>${errors.slice(0, 12).map((item) => `<div class="note">${esc(item.source || "fuente")}: ${esc(item.error || "")}</div>`).join("")}</div></div>`
+    : (s.latest ? `<p class="note mt">Sin errores registrados en la última corrida.</p>` : "");
+  if (!entries.length) {
+    $("#fuentesSources").innerHTML = `<div class="empty"><b>Sin corridas registradas.</b>${errorHtml}</div>`;
+    return;
+  }
+  const rows = entries.map(([key, value]) => {
+    const entry = value || {};
+    const status = entry.status || "unavailable";
+    const detail = [];
+    if (entry.label) detail.push(esc(entry.label));
+    if (entry.quality) detail.push(`calidad=${esc(entry.quality)}`);
+    if (entry.requests != null) detail.push(`${fmtNum(entry.requests)} petición(es), ${fmtNum(entry.ok_requests)} OK`);
+    if (entry.found != null) detail.push(`${fmtNum(entry.found)} encontrados`);
+    if (entry.new != null) detail.push(`${fmtNum(entry.new)} nuevos · ${fmtNum(entry.updated)} actualizados · ${fmtNum(entry.duplicates)} duplicados`);
+    if (entry.invalid != null) detail.push(`${fmtNum(entry.invalid)} inválidos`);
+    if (entry.empty_responses != null) detail.push(`${fmtNum(entry.empty_responses)} respuestas sin series`);
+    if (entry.note) detail.push(esc(entry.note));
+    if (Array.isArray(entry.errors) && entry.errors.length) detail.push(`errores: ${esc(entry.errors.slice(0, 4).join(" · "))}`);
+    return `<tr><td><b>${esc(entry.label || key)}</b><div class="note code-pill">${esc(key)}</div></td><td><span class="badge ${fuenteStatusClass(status)}">${esc(fuenteStatusLabel(status))}</span></td><td>${detail.join("<br>") || "—"}</td></tr>`;
+  }).join("");
+  $("#fuentesSources").innerHTML = `<div class="table-wrap"><table><thead><tr><th>Fuente / endpoint</th><th>Estado</th><th>Detalle real</th></tr></thead><tbody>${rows}</tbody></table></div>${errorHtml}`;
+}
+
+function renderFuentesObs(payload) {
+  if (!payload) {
+    $("#fuentesObsSub").textContent = "No disponible";
+    $("#fuentesObsBody").innerHTML = `<tr><td colspan="6" class="empty">No se pudieron cargar las observaciones.</td></tr>`;
+    return;
+  }
+  $("#fuentesObsSub").textContent = `${fmtNum(payload.total)} observación(es) normalizada(s) · últimos ${Math.min(payload.limit, payload.items.length)}`;
+  if (!payload.items.length) {
+    $("#fuentesObsBody").innerHTML = `<tr><td colspan="6"><div class="empty"><b>Sin observaciones todavía.</b>El conector aún no ha sincronizado o está desactivado.</div></td></tr>`;
+    return;
+  }
+  $("#fuentesObsBody").innerHTML = payload.items.map((item) => {
+    const rowDate = `${esc(item.observed_date)}${item.observed_hour != null ? ` ${String(item.observed_hour).padStart(2, "0")}:00` : ""}`;
+    return `<tr>
+      <td><b>${esc(item.station_name)}</b>${item.station_code ? ` <span class="code-pill">${esc(item.station_code)}</span>` : ""}<div class="note">${esc(item.network || "")}</div></td>
+      <td>${esc(item.department || "DESCONOCIDO")}${item.district ? `<div class="note">${esc(item.district)}</div>` : ""}</td>
+      <td class="nowrap">${rowDate}<div class="note">${esc(item.period_type)}</div></td>
+      <td>${esc(item.variable_label)}</td>
+      <td class="num">${fmtDec(item.value, 2)}</td>
+      <td>${esc(item.unit)}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderFuentesMonthly(payload) {
+  if (!payload) {
+    $("#fuentesMonthlySub").textContent = "No disponible";
+    $("#fuentesMonthlyBody").innerHTML = `<tr><td colspan="7" class="empty">No se pudieron cargar los agregados mensuales.</td></tr>`;
+    return;
+  }
+  $("#fuentesMonthlySub").textContent = `${fmtNum(payload.total)} agregado(s) por estación · faltantes no se rellenan con 0`;
+  if (!payload.items.length) {
+    $("#fuentesMonthlyBody").innerHTML = `<tr><td colspan="7"><div class="empty"><b>Sin agregados mensuales todavía.</b>Se calculan cuando hay observaciones válidas en el mes.</div></td></tr>`;
+    return;
+  }
+  $("#fuentesMonthlyBody").innerHTML = payload.items.map((item) => `<tr>
+    <td><b>${esc(item.station_name || item.station_id || "—")}</b>${item.station_code ? ` <span class="code-pill">${esc(item.station_code)}</span>` : ""}</td>
+    <td>${esc(item.department || "DESCONOCIDO")}</td>
+    <td class="nowrap">${String(item.month).padStart(2, "0")}/${item.year}</td>
+    <td>${esc(item.variable_label)}</td>
+    <td class="num">${fmtDec(item.value, 2)}<div class="note">${esc(item.unit)}</div></td>
+    <td class="num">${fmtDec(item.coverage_pct, 1)}%<div class="note">${fmtNum(item.days_covered)}/${fmtNum(item.days_in_month)} días</div></td>
+    <td><span class="badge ${item.is_complete ? "ok" : "warn"}">${item.is_complete ? "Completo" : "Incompleto"}</span><div class="note">${fmtNum(item.stations_observed)} estación(es)</div></td>
+  </tr>`).join("");
+}
+
+function renderFuentesRuns(s) {
+  const history = Array.isArray(s.history) ? s.history : [];
+  $("#fuentesRunsSub").textContent = history.length
+    ? `Últimas ${history.length} corrida(s) persistida(s) · próxima: ${s.next_run ? fmtDate(s.next_run, true) : "auto-run desactivado"}`
+    : "Sin corridas persistidas";
+  if (!history.length) {
+    $("#fuentesRunsBody").innerHTML = `<tr><td colspan="12"><div class="empty"><b>Sin corridas todavía.</b>El auto-run o una sincronización manual crearán el primer registro.</div></td></tr>`;
+    return;
+  }
+  $("#fuentesRunsBody").innerHTML = history.map((run) => `<tr>
+    <td class="nowrap">${fmtDate(run.started_at, true)}</td>
+    <td><span class="badge info">${esc(run.trigger)}</span></td>
+    <td><span class="badge ${run.status === "ok" ? "ok" : run.status === "partial" ? "warn" : run.status === "error" ? "bad" : "info"}">${esc(runStatusLabel(run.status))}</span></td>
+    <td class="num">${fmtNum(run.found)}</td>
+    <td class="num">${fmtNum(run.new)}</td>
+    <td class="num">${fmtNum(run.updated)}</td>
+    <td class="num">${fmtNum(run.duplicates)}</td>
+    <td class="num">${fmtNum(run.invalid_count)}</td>
+    <td class="num">${fmtNum(run.errors_count)}</td>
+    <td class="num">${fmtNum(run.retries)}</td>
+    <td class="num">${run.duration_ms != null ? (Number(run.duration_ms) / 1000).toFixed(1) + " s" : "—"}</td>
+    <td>${esc(run.message || "")}</td>
+  </tr>`).join("");
+}
+
+function renderFuentesMethodology(body) {
+  const s = body.senamhi || {};
+  const methodology = s.methodology || {};
+  const pages = s.source_pages || {};
+  const methodologyHtml = Object.entries(methodology)
+    .map(([key, value]) => `<p class="note"><b>${esc(key)}:</b> ${esc(value)}</p>`)
+    .join("");
+  const pageLinks = Object.entries(pages)
+    .map(([key, url]) => {
+      const safe = safeHref(url);
+      return safe ? `<a class="btn small ghost" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(key)}</a>` : "";
+    })
+    .join("");
+  const other = [
+    ["Papers OA", body.papers ? `${body.papers.latest ? `${body.papers.latest.status}` : "sin corridas"} · habilitado=${body.papers.enabled}` : "—"],
+    ["Evidencia", body.evidence ? `${body.evidence.counts?.pendiente || 0} pendientes · ${body.evidence.counts?.aprobado || 0} aprobados · NVIDIA=${body.evidence.enabled}` : "—"],
+    ["Radar", body.radar ? `activo=${body.radar.enabled} · corre=${body.radar.running} · cada ${body.radar.interval_minutes} min` : "—"],
+    ["Modelo", body.model ? `disponible=${body.model.available} · corre=${body.model.running} · autopromote=${body.model.autopromote}` : "—"],
+    ["Datasets manuales", body.datasets ? `${fmtNum(body.datasets.count)} conjunto(s) · ${fmtNum(body.datasets.observations)} fila(s) de observaciones` : "—"],
+  ].map(([label, value]) => `<div><span>${esc(label)}</span><b>${esc(value)}</b></div>`).join("");
+  $("#fuentesMethodology").innerHTML = `
+    <p class="note"><b>Reglas del conector:</b> solo URLs oficiales de www.senamhi.gob.pe, User-Agent identificable, límites de tasa, timeouts y reintentos con backoff/Retry-After; sin seguir redirecciones fuera del dominio, sin login/captchas/paywalls y sin descargar imágenes de mapas. El crudo se conserva comprimido con SHA-256. Los valores inválidos o faltantes (p. ej. -999) se descartan y se cuentan; nunca se convierten en 0. Si no hay mapeo territorial riguroso, el departamento queda DESCONOCIDO. Esta capa no cambia los umbrales 20/10, el índice ni el modelo.</p>
+    <div class="mini-list mt">${other}</div>
+    <div class="actions mt">${pageLinks}</div>
+    <div class="mt">${methodologyHtml}</div>
+    <p class="note mt"><b>Render free:</b> el servicio duerme por inactividad y el disco es efímero; las tablas SENAMHI pueden perderse al reiniciar. Al arrancar/despertar, el planificador revisa si toca sincronizar y ejecuta en el servidor sin depender del navegador.</p>`;
+}
+
+async function syncSenamhiNow() {
+  const button = $("#senamhiSync");
+  if (!button) return;
+  button.disabled = true;
+  button.textContent = "Iniciando…";
+  try {
+    const result = await api("/senamhi/sync", { method: "POST" });
+    toast(result.message || "Sincronización SENAMHI iniciada en segundo plano.", "ok");
+    await loadFuentes({ silent: true });
+  } catch (error) {
+    if (error.status === 409) toast("Ya hay una sincronización SENAMHI en curso. Se mostrará el avance al terminar.", "bad");
+    else if (error.status === 503) toast("El conector SENAMHI está desactivado o falta httpx en el servidor.", "bad");
+    else if (error.status === 403) toast("Tu rol no permite sincronizar fuentes.", "bad");
+    else toast(error.message, "bad");
+    button.disabled = false;
+    button.textContent = "Sincronizar SENAMHI";
+  }
 }
 
 /* -------------------------------------------------------------------- radar */
