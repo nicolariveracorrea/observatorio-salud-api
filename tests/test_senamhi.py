@@ -481,6 +481,38 @@ def test_request_with_retries_retry_after_and_official_host_only():
     asyncio.run(run())
 
 
+def test_circuit_breaker_opens_after_consecutive_network_failures(tmp_path: Path):
+    settings = make_settings(tmp_path)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ConnectTimeout("timeout simulado", request=request)
+
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False
+        ) as client:
+            sync = SenamhiSync(settings, client, sleep_func=fake_sleep)
+            with pytest.raises(senamhi_module.SenamhiSourceError):
+                await sync._fetch("run-test", "fuente1", "GET", TEMP_PAGE_URL)
+            assert sync.circuit_open is False
+            assert calls["n"] == 3  # 3 intentos con backoff en la 1.ª petición
+            with pytest.raises(senamhi_module.SenamhiSourceError):
+                await sync._fetch("run-test", "fuente2", "GET", TEMP_PAGE_URL)
+            assert sync.circuit_open is True
+            assert calls["n"] == 6  # 2.ª petición también agotó sus 3 intentos
+            with pytest.raises(senamhi_module.SenamhiSourceError) as excinfo:
+                await sync._fetch("run-test", "fuente3", "GET", TEMP_PAGE_URL)
+            assert "circuito abierto" in str(excinfo.value)
+            assert calls["n"] == 6  # no se insiste más contra la fuente
+
+    asyncio.run(run())
+
+
 # -------------------------------------------------- persistencia y agregados
 def _seed_observations(settings: Settings) -> None:
     init_db(settings)

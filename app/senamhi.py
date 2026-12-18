@@ -94,6 +94,7 @@ DEFAULT_MAX_ATTEMPTS = 3
 MAX_RESPONSE_BYTES = 6_000_000
 MAX_RAW_EXCERPT = 1200
 AUTORUN_CHECK_SECONDS = 15
+CIRCUIT_FAILURE_THRESHOLD = 2
 LIMA_TZ = timezone(timedelta(hours=-5))
 
 VARIABLES: dict[str, dict[str, Any]] = {
@@ -2097,7 +2098,10 @@ def _make_client(settings: Settings) -> Any:
     if httpx is None:  # pragma: no cover - depende del entorno
         raise SenamhiUnavailableError("Falta la dependencia httpx para el conector SENAMHI.")
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(float(settings.senamhi_timeout_seconds), connect=10.0),
+        timeout=httpx.Timeout(
+            float(settings.senamhi_timeout_seconds),
+            connect=min(8.0, max(3.0, float(settings.senamhi_timeout_seconds) / 3.0)),
+        ),
         follow_redirects=False,
         headers={
             "User-Agent": settings.senamhi_user_agent,
@@ -2131,6 +2135,16 @@ class SenamhiSync:
         self.retries = 0
         self.raw_written = 0
         self.raw_bytes = 0
+        self.consecutive_failures = 0
+        self.circuit_open = False
+
+    def _note_fetch_failure(self) -> None:
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD:
+            self.circuit_open = True
+
+    def _note_fetch_success(self) -> None:
+        self.consecutive_failures = 0
 
     async def _fetch(
         self,
@@ -2143,6 +2157,11 @@ class SenamhiSync:
         data: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         _official_url(url)
+        if self.circuit_open:
+            raise SenamhiSourceError(
+                f"{source_kind}: circuito abierto tras fallos consecutivos de red; "
+                "se omite para no insistir contra la fuente."
+            )
         full_url = f"{url}?{urlencode(params)}" if params else url
         response, attempts = await request_with_retries(
             self.client,
@@ -2157,11 +2176,15 @@ class SenamhiSync:
         )
         self.retries += max(0, len(attempts) - 1)
         if response is None:
+            self._note_fetch_failure()
             detail = attempts[-1]["error"] if attempts else "sin respuesta"
             raise SenamhiSourceError(f"{source_kind}: fallo de red ({detail}).")
         status = int(getattr(response, "status_code", 0) or 0)
         if status != 200:
+            if status in RETRYABLE_STATUSES:
+                self._note_fetch_failure()
             raise SenamhiSourceError(f"{source_kind}: HTTP {status} (no se siguen redirecciones).")
+        self._note_fetch_success()
         content = bytes(response.content or b"")
         if len(content) > MAX_RESPONSE_BYTES:
             raise SenamhiSourceError(
@@ -2336,8 +2359,11 @@ class SenamhiSync:
             entry = sources.setdefault(
                 source, {"label": source, "status": "error", "errors": []}
             )
-            entry.setdefault("errors", []).append(message[:500])
-            errors.append({"source": source, "error": message[:500], **extra})
+            entry.setdefault("errors", [])
+            if len(entry["errors"]) < 12:
+                entry["errors"].append(message[:500])
+            if len(errors) < 80:
+                errors.append({"source": source, "error": message[:500], **extra})
             counts["errors_count"] += 1
 
         def count_variables(observations: Iterable[dict[str, Any]]) -> None:
